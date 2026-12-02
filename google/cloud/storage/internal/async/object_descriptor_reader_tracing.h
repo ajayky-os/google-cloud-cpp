@@ -18,6 +18,8 @@
 #include "google/cloud/storage/async/reader_connection.h"
 #include "google/cloud/storage/internal/async/read_range.h"
 #include "google/cloud/internal/opentelemetry.h"
+#include <functional>
+#include <memory>
 
 namespace google {
 namespace cloud {
@@ -28,7 +30,9 @@ std::unique_ptr<storage::AsyncReaderConnection>
 MakeTracingObjectDescriptorReader(
     std::shared_ptr<ReadRange> impl, absl::string_view cache_status,
     opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> parent_span =
-        opentelemetry::trace::Tracer::GetCurrentSpan());
+        opentelemetry::trace::Tracer::GetCurrentSpan(),
+    std::shared_ptr<void> keep_alive = {},
+    std::function<void()> on_cancel = {});
 
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
 }  // namespace storage_internal

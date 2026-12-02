@@ -131,9 +131,15 @@ class MultiStreamManager {
     }
   }
 
-  void RemoveStreamAndNotifyRanges(StreamIterator it, Status const& status) {
+  std::unordered_map<std::int64_t, std::shared_ptr<RangeT>> ExtractStreamRanges(
+      StreamIterator it) {
     auto ranges = std::move(it->active_ranges);
     streams_.erase(it);
+    return ranges;
+  }
+
+  void RemoveStreamAndNotifyRanges(StreamIterator it, Status const& status) {
+    auto ranges = ExtractStreamRanges(it);
     for (auto const& kv : ranges) {
       kv.second->OnFinish(status);
     }
@@ -177,6 +183,7 @@ class MultiStreamManager {
   }
 
   bool Empty() const { return streams_.empty(); }
+  StreamIterator End() { return streams_.end(); }
   ConstStreamIterator End() const { return streams_.end(); }
   std::size_t Size() const { return streams_.size(); }
 

@@ -335,6 +335,14 @@ class AsyncClient {
       google::storage::v2::BidiReadObjectSpec spec, Options opts = {});
 
   /**
+   * Pre-warms credentials, gRPC channel(s), and GCS bucket routing metadata
+   * for bidirectional streaming reads (`BidiReadObject`).
+   */
+  future<Status> WarmUp(BucketName const& bucket_name, Options opts = {});
+  future<Status> WarmUp(google::storage::v2::BidiReadObjectSpec spec,
+                        Options opts = {});
+
+  /**
    * A streaming download for the contents of an object.
    *
    * When satisfied, the returned future has a reader to asynchronously download

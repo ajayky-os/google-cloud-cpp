@@ -17,6 +17,7 @@
 
 #include "google/cloud/internal/attributes.h"
 #include "google/cloud/version.h"
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -110,8 +111,123 @@ struct EnableMultiStreamOptimizationOption {
   using Type = bool;
 };
 
+#define GOOGLE_CLOUD_CPP_HAVE_BIDI_OPEN_TIMINGS 1
+
+/**
+ * If enabled, records sub-stage steady_clock durations (`Start`, `Write`, and
+ * initial `Read` reply) during `OpenObject` and exposes them via
+ * `ObjectDescriptor::GetOpenTimings()`. Defaults to `false` (zero clock reads).
+ */
+struct BidiOpenTimingsOption {
+  using Type = bool;
+};
+
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
 }  // namespace storage
+
+namespace storage_experimental {
+GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_BEGIN
+
+#define GOOGLE_CLOUD_CPP_HAVE_BIDI_OPEN_CACHE 1
+
+/**
+ * Enables the SDK-internal `BidiReadObject` open handle & warm-stream cache
+ * behind `AsyncClient::Open()`. Defaults to `false` (opt-in).
+ */
+struct EnableBidiOpenCacheOption {
+  using Type = bool;
+};
+
+/**
+ * Maximum number of object entries (`Tier-A` metadata + `BidiReadHandle` +
+ * `routing_token`) retained per `AsyncClient` connection. Defaults to `10,000`.
+ */
+struct BidiOpenCacheMaxEntriesOption {
+  using Type = std::size_t;
+};
+
+/**
+ * Maximum total idle parked `BidiReadObject` streams (`Tier-B` `K = 1`
+ * exclusive-checkout slots) retained per `AsyncClient` connection. Defaults to
+ * `256`. Setting `0` disables `Tier-B` stream pooling while keeping `Tier-A`
+ * handle/metadata caching active.
+ */
+struct BidiOpenCacheMaxStreamsOption {
+  using Type = std::size_t;
+};
+
+/**
+ * Maximum idle parked `BidiReadObject` streams retained for any single object
+ * key. Defaults to `8`.
+ */
+struct BidiOpenCacheMaxIdleStreamsPerObjectOption {
+  using Type = std::size_t;
+};
+
+/**
+ * Maximum time-to-live for cached `Tier-A` `BidiReadHandle` / `Object` metadata
+ * entries (clamped to server `refresh_after` when present). Defaults to 5 min.
+ */
+struct BidiOpenCacheHandleTtlOption {
+  using Type = std::chrono::milliseconds;
+};
+
+/**
+ * Maximum idle duration before a parked `Tier-B` `BidiReadObject` stream is
+ * gracefully half-closed (`WritesDone`) by the background reaper. Defaults to
+ * 60s.
+ */
+struct BidiOpenCacheIdleStreamTtlOption {
+  using Type = std::chrono::milliseconds;
+};
+
+/**
+ * Hard non-sliding maximum lifetime of any cached `Tier-B` stream from its
+ * initial creation time. Prevents unbounded staleness and long-lived backend
+ * pinning. `0` disables the hard age cap. Defaults to `60s`.
+ */
+struct BidiOpenCacheMaxStreamAgeOption {
+  using Type = std::chrono::milliseconds;
+};
+
+/**
+ * Allows caching opens where `BidiReadObjectSpec::generation() == 0`
+ * (unversioned reads). Defaults to `false` so read-after-write consistency is
+ * preserved by default; enable explicitly only for read-only or bounded-
+ * staleness workloads.
+ */
+struct BidiOpenCacheAllowUnversionedOption {
+  using Type = bool;
+};
+
+/**
+ * Minimum number of recent opens of an object key required before its idle
+ * stream is admitted (parked) into the `Tier-B` stream pool (Caffeine-style
+ * scan-resistant admission filter). `1` parks on first open; `2` rejects
+ * one-shot scan files from polluting the idle stream pool. Defaults to `1`.
+ */
+struct BidiOpenCacheAdmissionMinHitsOption {
+  using Type = std::size_t;
+};
+
+/**
+ * Reserved / deprecated option kept for ABI/config compatibility. Defaults to
+ * `false`.
+ */
+struct BidiOpenCacheBackgroundRefreshOption {
+  using Type = bool;
+};
+
+/**
+ * Per-call option on `AsyncClient::Open()` that bypasses `BidiOpenCache` lookup
+ * and insertion when set to `true`. Defaults to `false`.
+ */
+struct BidiOpenCacheBypassOption {
+  using Type = bool;
+};
+
+GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
+}  // namespace storage_experimental
 }  // namespace cloud
 }  // namespace google
 

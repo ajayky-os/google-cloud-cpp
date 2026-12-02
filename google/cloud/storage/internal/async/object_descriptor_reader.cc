@@ -13,17 +13,29 @@
 // limitations under the License.
 
 #include "google/cloud/storage/internal/async/object_descriptor_reader.h"
+#include "google/cloud/internal/make_status.h"
+#include <utility>
 
 namespace google {
 namespace cloud {
 namespace storage_internal {
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_BEGIN
 
-ObjectDescriptorReader::ObjectDescriptorReader(std::shared_ptr<ReadRange> impl)
-    : impl_(std::move(impl)) {}
+ObjectDescriptorReader::ObjectDescriptorReader(
+    std::shared_ptr<ReadRange> impl, std::shared_ptr<void> keep_alive,
+    std::function<void()> on_cancel)
+    : impl_(std::move(impl)),
+      keep_alive_(std::move(keep_alive)),
+      on_cancel_(std::move(on_cancel)) {}
 
-void ObjectDescriptorReader::Cancel() { /* noop, cannot cancel a single range
-                                           read */
+ObjectDescriptorReader::~ObjectDescriptorReader() { Cancel(); }
+
+void ObjectDescriptorReader::Cancel() {
+  if (impl_ && !impl_->IsDone()) {
+    if (on_cancel_) on_cancel_();
+    impl_->OnFinish(google::cloud::internal::CancelledError(
+        "AsyncReader cancelled", GCP_ERROR_INFO()));
+  }
 }
 
 future<ObjectDescriptorReader::ReadResponse> ObjectDescriptorReader::Read() {

@@ -84,6 +84,11 @@ class ObjectDescriptor {
    */
   bool IsOpen() const;
 
+  ObjectDescriptorConnection::OpenTimings GetOpenTimings() const;
+
+  void ReportReadOutcome(std::int64_t elapsed_ms);
+  std::size_t ActiveStreamsCount() const;
+
  private:
   std::shared_ptr<ObjectDescriptorConnection> impl_;
 };

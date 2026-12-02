@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 
 namespace google {
 namespace cloud {
@@ -55,6 +56,33 @@ class ObjectDescriptorConnection {
     std::int64_t length;
   };
 
+  struct OpenTimings {
+    static constexpr int kOutcomeBypassOrDisabled = 0;
+    static constexpr int kOutcomeHitStream = 1;
+    static constexpr int kOutcomeHitHandle = 2;
+    static constexpr int kOutcomeHitHandleFallback = 3;
+    static constexpr int kOutcomeMissCold = 4;
+
+    std::int64_t start_ns = 0;
+    std::int64_t write_ns = 0;
+    std::int64_t reply_ns = 0;
+    bool wire_rpc_issued = true;
+    int cache_outcome = kOutcomeBypassOrDisabled;
+    std::int64_t cache_lookup_ns = 0;
+    // Step 1 & Step 2 profiling fields.
+    std::string peer;
+    std::uint64_t stream_uid = 0;
+    std::int64_t stream_age_ms = 0;
+    std::int64_t stream_idle_ms = 0;
+    std::int64_t stream_reuse_count = 0;
+    std::int64_t stream_bytes_before = 0;
+    std::int64_t channel_age_at_open_ms = 0;
+    bool forced_reopen = false;
+    std::string avoided_peer;
+  };
+
+  virtual OpenTimings GetOpenTimings() const { return {}; }
+
   /**
    * Starts a new range read in the current descriptor.
    */
@@ -69,6 +97,9 @@ class ObjectDescriptorConnection {
    * permanent failure.
    */
   virtual bool IsOpen() const = 0;
+
+  virtual void ReportReadOutcome(std::int64_t /*elapsed_ms*/) {}
+  virtual std::size_t ActiveStreamsCount() const { return 1; }
 };
 
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END

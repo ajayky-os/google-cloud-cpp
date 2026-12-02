@@ -22,6 +22,7 @@
 #include "google/cloud/storage/idempotency_policy.h"
 #include "google/cloud/storage/internal/async/reader_connection_factory.h"
 #include "google/cloud/storage/internal/hash_function.h"
+#include "google/cloud/storage/internal/hedged_read_metrics.h"
 #include "google/cloud/storage/options.h"
 #include "google/cloud/storage/retry_policy.h"
 #include "google/cloud/async_streaming_read_write_rpc.h"
@@ -34,6 +35,7 @@
 #include "google/storage/v2/storage.pb.h"
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -44,6 +46,9 @@ namespace storage_internal {
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_BEGIN
 class GrpcChannelRefresh;
 class StorageStub;
+struct AsyncHedgeBudget;
+class AsyncHedgeTimerQueue;
+class BidiOpenCache;
 
 class AsyncConnectionImpl
     : public storage::AsyncConnection,
@@ -53,7 +58,7 @@ class AsyncConnectionImpl
                                std::shared_ptr<GrpcChannelRefresh> refresh,
                                std::shared_ptr<StorageStub> stub,
                                Options options);
-  ~AsyncConnectionImpl() override = default;
+  ~AsyncConnectionImpl() override;
 
   Options options() const override { return options_; }
 
@@ -65,6 +70,8 @@ class AsyncConnectionImpl
 
   future<StatusOr<std::shared_ptr<storage::ObjectDescriptorConnection>>> Open(
       OpenParams p) override;
+
+  future<Status> WarmUp(WarmUpParams p) override;
 
   future<StatusOr<std::unique_ptr<storage::AsyncReaderConnection>>> ReadObject(
       ReadObjectParams p) override;
@@ -104,6 +111,11 @@ class AsyncConnectionImpl
       google::cloud::internal::ImmutableOptions current,
       google::storage::v2::ReadObjectRequest request,
       std::shared_ptr<storage::internal::HashFunction> hash_function);
+
+  // Expose cache stats for unit and integration testing.
+  std::shared_ptr<BidiOpenCache> bidi_open_cache() const {
+    return bidi_open_cache_;
+  }
 
  private:
   std::weak_ptr<AsyncConnectionImpl> WeakFromThis() {
@@ -150,6 +162,11 @@ class AsyncConnectionImpl
   std::shared_ptr<StorageStub> stub_;
   Options options_;
   google::cloud::internal::InvocationIdGenerator invocation_id_generator_;
+  std::mutex hedge_init_mu_;
+  std::shared_ptr<storage::internal::HedgedReadMetrics> hedged_read_metrics_;
+  std::shared_ptr<AsyncHedgeBudget> hedge_budget_;
+  std::shared_ptr<AsyncHedgeTimerQueue> hedge_timer_queue_;
+  std::shared_ptr<BidiOpenCache> bidi_open_cache_;
 };
 
 /// Create a connection and the default stub.

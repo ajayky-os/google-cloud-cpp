@@ -47,6 +47,10 @@ class AsyncObjectDescriptorConnectionTracing
   }
   bool IsOpen() const override { return impl_->IsOpen(); }
 
+  OpenTimings GetOpenTimings() const override {
+    return impl_->GetOpenTimings();
+  }
+
   std::unique_ptr<storage::AsyncReaderConnection> Read(ReadParams p) override {
     internal::OTelScope scope(span_);
     span_->AddEvent("gl-cpp.open.read",
@@ -59,6 +63,14 @@ class AsyncObjectDescriptorConnectionTracing
   void MakeSubsequentStream() override {
     return impl_->MakeSubsequentStream();
   };
+
+  void ReportReadOutcome(std::int64_t elapsed_ms) override {
+    impl_->ReportReadOutcome(elapsed_ms);
+  }
+
+  std::size_t ActiveStreamsCount() const override {
+    return impl_->ActiveStreamsCount();
+  }
 
  private:
   opentelemetry::nostd::shared_ptr<opentelemetry::trace::Span> span_;

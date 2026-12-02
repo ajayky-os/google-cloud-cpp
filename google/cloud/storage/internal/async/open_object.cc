@@ -13,11 +13,13 @@
 // limitations under the License.
 
 #include "google/cloud/storage/internal/async/open_object.h"
+#include "google/cloud/storage/async/options.h"
 #include "google/cloud/storage/internal/grpc/scale_stall_timeout.h"
 #include "google/cloud/storage/options.h"
 #include "google/cloud/internal/async_read_write_stream_timeout.h"
 #include "google/cloud/internal/make_status.h"
 #include "absl/strings/str_cat.h"
+#include <algorithm>
 #include <utility>
 
 namespace google {
@@ -39,12 +41,17 @@ OpenObject::OpenObject(storage_internal::StorageStub& stub, CompletionQueue& cq,
                        std::shared_ptr<grpc::ClientContext> context,
                        google::cloud::internal::ImmutableOptions options,
                        google::storage::v2::BidiReadObjectRequest request)
-    : rpc_(std::make_shared<OpenStream>(CreateRpc(
-          stub, cq, std::move(context), std::move(options), request))),
+    : record_timings_(options->get<storage::BidiOpenTimingsOption>()),
+      context_(std::move(context)),
+      rpc_(CreateOpenStream(stub, cq, context_, std::move(options), request)),
       initial_request_(std::move(request)) {}
 
 future<StatusOr<OpenStreamResult>> OpenObject::Call() {
+  promise_ = promise<StatusOr<OpenStreamResult>>([w = WeakFromThis()] {
+    if (auto self = w.lock()) self->rpc_->Cancel();
+  });
   auto future = promise_.get_future();
+  if (record_timings_) stage_start_ = std::chrono::steady_clock::now();
   rpc_->Start().then([w = WeakFromThis()](auto f) {
     if (auto self = w.lock()) self->OnStart(f.get());
   });
@@ -55,7 +62,7 @@ std::weak_ptr<OpenObject> OpenObject::WeakFromThis() {
   return shared_from_this();
 }
 
-std::unique_ptr<OpenStream::StreamingRpc> OpenObject::CreateRpc(
+std::shared_ptr<OpenStream> OpenObject::CreateOpenStream(
     storage_internal::StorageStub& stub, CompletionQueue& cq,
     std::shared_ptr<grpc::ClientContext> context,
     google::cloud::internal::ImmutableOptions options,
@@ -68,14 +75,18 @@ std::unique_ptr<OpenStream::StreamingRpc> OpenObject::CreateRpc(
       google::storage::v2::ServiceConstants::MAX_READ_CHUNK_BYTES);
   std::unique_ptr<OpenStream::StreamingRpc> rpc =
       stub.AsyncBidiReadObject(cq, std::move(context), std::move(options));
-  return std::make_unique<
+  auto activity =
+      std::make_shared<google::cloud::internal::AsyncStreamReadActivityState>();
+  auto wrapped = std::make_unique<
       google::cloud::internal::AsyncStreamingReadWriteRpcTimeout<
           google::storage::v2::BidiReadObjectRequest,
           google::storage::v2::BidiReadObjectResponse>>(
-      cq, timeout, timeout, timeout, std::move(rpc));
+      cq, timeout, timeout, timeout, std::move(rpc), activity);
+  return std::make_shared<OpenStream>(std::move(wrapped), std::move(activity));
 }
 
 void OpenObject::OnStart(bool ok) {
+  EndStage(timings_.start_ns);
   if (!ok) return DoFinish();
   rpc_->Write(initial_request_).then([w = WeakFromThis()](auto f) {
     if (auto self = w.lock()) self->OnWrite(f.get());
@@ -83,6 +94,7 @@ void OpenObject::OnStart(bool ok) {
 }
 
 void OpenObject::OnWrite(bool ok) {
+  EndStage(timings_.write_ns);
   if (!ok) return DoFinish();
   rpc_->Read().then([w = WeakFromThis()](auto f) {
     if (auto self = w.lock()) self->OnRead(f.get());
@@ -91,12 +103,39 @@ void OpenObject::OnWrite(bool ok) {
 
 void OpenObject::OnRead(
     std::optional<google::storage::v2::BidiReadObjectResponse> response) {
+  EndStage(timings_.reply_ns);
   if (!response) return DoFinish();
-  promise_.set_value(OpenStreamResult{std::move(rpc_), std::move(*response)});
+  if (context_) {
+    timings_.peer = context_->peer();
+    context_.reset();
+  }
+  auto resolved = initial_request_.read_object_spec();
+  if (response->has_read_handle() &&
+      !response->read_handle().handle().empty()) {
+    *resolved.mutable_read_handle() = response->read_handle();
+  }
+  promise_.set_value(OpenStreamResult{rpc_, std::move(*response), timings_,
+                                      std::move(resolved)});
+}
+
+void OpenObject::EndStage(std::int64_t& out_ns) {
+  if (!record_timings_) return;
+  auto const now = std::chrono::steady_clock::now();
+  out_ns = std::max<std::int64_t>(
+      0, std::chrono::duration_cast<std::chrono::nanoseconds>(now - stage_start_)
+             .count());
+  stage_start_ = now;
 }
 
 void OpenObject::DoFinish() {
-  rpc_->Finish().then([w = WeakFromThis()](auto f) {
+  context_.reset();
+  auto pending = rpc_->Finish();
+  if (!pending.valid()) {
+    promise_.set_value(google::cloud::internal::CancelledError(
+        "Stream cancelled while opening", GCP_ERROR_INFO()));
+    return;
+  }
+  pending.then([w = WeakFromThis()](auto f) {
     if (auto self = w.lock()) self->OnFinish(f.get());
   });
 }

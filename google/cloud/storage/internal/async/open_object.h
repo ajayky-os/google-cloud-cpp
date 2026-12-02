@@ -25,6 +25,8 @@
 #include "google/cloud/version.h"
 #include "google/storage/v2/storage.pb.h"
 #include <grpcpp/grpcpp.h>
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -91,7 +93,7 @@ class OpenObject : public std::enable_shared_from_this<OpenObject> {
  private:
   std::weak_ptr<OpenObject> WeakFromThis();
 
-  static std::unique_ptr<OpenStream::StreamingRpc> CreateRpc(
+  static std::shared_ptr<OpenStream> CreateOpenStream(
       storage_internal::StorageStub& stub, CompletionQueue& cq,
       std::shared_ptr<grpc::ClientContext> context,
       google::cloud::internal::ImmutableOptions options,
@@ -103,10 +105,15 @@ class OpenObject : public std::enable_shared_from_this<OpenObject> {
       std::optional<google::storage::v2::BidiReadObjectResponse> response);
   void DoFinish();
   void OnFinish(Status status);
+  void EndStage(std::int64_t& out_ns);
 
-  std::shared_ptr<OpenStream> rpc_;
+  bool const record_timings_;
+  std::shared_ptr<grpc::ClientContext> context_;
+  std::shared_ptr<OpenStream> const rpc_;
   promise<StatusOr<OpenStreamResult>> promise_;
   google::storage::v2::BidiReadObjectRequest initial_request_;
+  std::chrono::steady_clock::time_point stage_start_{};
+  OpenStreamTimings timings_{};
 };
 
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END

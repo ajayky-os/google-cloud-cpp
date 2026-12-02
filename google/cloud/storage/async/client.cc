@@ -107,6 +107,28 @@ future<StatusOr<ObjectDescriptor>> AsyncClient::Open(
   return Open(std::move(spec), std::move(opts));
 }
 
+future<Status> AsyncClient::WarmUp(BucketName const& bucket_name,
+                                   Options opts) {
+  auto spec = google::storage::v2::BidiReadObjectSpec{};
+  spec.set_bucket(bucket_name.FullName());
+  spec.set_object("__gcs_sdk_warmup_nonexistent_object__");
+  spec.set_generation(1);
+  return WarmUp(std::move(spec), std::move(opts));
+}
+
+future<Status> AsyncClient::WarmUp(
+    google::storage::v2::BidiReadObjectSpec spec, Options opts) {
+  if (spec.object().empty()) {
+    spec.set_object("__gcs_sdk_warmup_nonexistent_object__");
+  }
+  if (spec.generation() == 0) {
+    spec.set_generation(1);
+  }
+  return connection_->WarmUp(
+      {std::move(spec), google::cloud::internal::MergeOptions(
+                            std::move(opts), connection_->options())});
+}
+
 future<StatusOr<std::pair<AsyncReader, AsyncToken>>> AsyncClient::ReadObject(
     BucketName const& bucket_name, std::string object_name, Options opts) {
   auto request = google::storage::v2::ReadObjectRequest{};

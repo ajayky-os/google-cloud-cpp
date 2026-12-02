@@ -54,6 +54,20 @@ std::pair<AsyncReader, AsyncToken> ObjectDescriptor::ReadLast(
 
 bool ObjectDescriptor::IsOpen() const { return impl_->IsOpen(); }
 
+ObjectDescriptorConnection::OpenTimings ObjectDescriptor::GetOpenTimings()
+    const {
+  return impl_ ? impl_->GetOpenTimings()
+               : ObjectDescriptorConnection::OpenTimings{};
+}
+
+void ObjectDescriptor::ReportReadOutcome(std::int64_t elapsed_ms) {
+  if (impl_) impl_->ReportReadOutcome(elapsed_ms);
+}
+
+std::size_t ObjectDescriptor::ActiveStreamsCount() const {
+  return impl_ ? impl_->ActiveStreamsCount() : 0;
+}
+
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
 }  // namespace storage
 }  // namespace cloud

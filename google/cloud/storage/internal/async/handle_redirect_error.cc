@@ -34,8 +34,12 @@ void ApplyRedirectErrors(google::storage::v2::BidiReadObjectSpec& spec,
     google::storage::v2::BidiReadObjectRedirectedError error =
         google::storage::v2::BidiReadObjectRedirectedError{};
     if (!any.UnpackTo(&error)) continue;
-    *spec.mutable_read_handle() = std::move(*error.mutable_read_handle());
-    *spec.mutable_routing_token() = std::move(*error.mutable_routing_token());
+    if (error.has_read_handle() && !error.read_handle().handle().empty()) {
+      *spec.mutable_read_handle() = std::move(*error.mutable_read_handle());
+    }
+    if (!error.routing_token().empty()) {
+      *spec.mutable_routing_token() = std::move(*error.mutable_routing_token());
+    }
   }
 }
 

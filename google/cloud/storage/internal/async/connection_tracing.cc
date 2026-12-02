@@ -84,6 +84,12 @@ class AsyncConnectionTracing : public storage::AsyncConnection {
         });
   }
 
+  future<Status> WarmUp(WarmUpParams p) override {
+    auto span = internal::MakeSpan("storage::AsyncConnection::WarmUp");
+    internal::OTelScope scope(span);
+    return internal::EndSpan(std::move(span), impl_->WarmUp(std::move(p)));
+  }
+
   future<StatusOr<std::unique_ptr<storage::AsyncReaderConnection>>> ReadObject(
       ReadObjectParams p) override {
     auto span = internal::MakeSpan("storage::AsyncConnection::ReadObject");

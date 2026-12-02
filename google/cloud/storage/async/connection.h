@@ -106,6 +106,17 @@ class AsyncConnection {
   virtual future<StatusOr<std::shared_ptr<ObjectDescriptorConnection>>> Open(
       OpenParams p) = 0;
 
+  struct WarmUpParams {
+    google::storage::v2::BidiReadObjectSpec read_spec;
+    Options options;
+  };
+
+  /// Pre-warm credentials, gRPC channel pool, and bucket routing metadata.
+  virtual future<Status> WarmUp(WarmUpParams /*p*/) {
+    return make_ready_future(
+        Status(StatusCode::kUnimplemented, "WarmUp not implemented"));
+  }
+
   /**
    * A thin wrapper around the `ReadObject()` parameters.
    *

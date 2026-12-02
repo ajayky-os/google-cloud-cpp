@@ -25,7 +25,10 @@
 #include "google/cloud/status.h"
 #include "google/cloud/version.h"
 #include "google/storage/v2/storage.pb.h"
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -40,6 +43,12 @@ namespace storage_internal {
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_BEGIN
 
 struct ReadStream : public storage_internal::StreamBase {
+  static std::int64_t NowSteadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+  }
+
   ReadStream(std::shared_ptr<OpenStream> stream,
              std::unique_ptr<storage::ResumePolicy> resume_policy)
       : stream(std::move(stream)), resume_policy(std::move(resume_policy)) {}
@@ -54,6 +63,9 @@ struct ReadStream : public storage_internal::StreamBase {
   bool write_pending = false;
   bool read_pending = false;
   bool resuming = false;
+  bool finishing = false;
+  bool closing_idle = false;
+  std::atomic<std::int64_t> last_activity_ns{NowSteadyNs()};
   // Consecutive resume attempts for *this* stream, used only for diagnostics.
   // Guarded by the descriptor's `mu_`.
   //
@@ -97,7 +109,8 @@ class ObjectDescriptorImpl
                        OpenStreamFactory make_clean_resume_stream,
                        google::storage::v2::BidiReadObjectSpec read_object_spec,
                        std::shared_ptr<OpenStream> stream, Options options,
-                       std::function<bool()> transport_ok);
+                       std::function<bool()> transport_ok,
+                       OpenStreamTimings open_timings = {});
 
   ~ObjectDescriptorImpl() override;
 
@@ -116,11 +129,49 @@ class ObjectDescriptorImpl
   // Start a new ranged read.
   std::unique_ptr<storage::AsyncReaderConnection> Read(ReadParams p) override;
 
+  std::unique_ptr<storage::AsyncReaderConnection> ReadWithLease(
+      ReadParams p, std::shared_ptr<void> keep_alive,
+      std::function<void()> on_reader_cancel = {});
+
   void MakeSubsequentStream() override;
 
   std::size_t StreamSize() const;
+  std::size_t ActiveStreamsCount() const override { return StreamSize(); }
+  std::size_t ActiveRangesCount() const;
 
   bool IsOpen() const override;
+
+  OpenTimings GetOpenTimings() const override;
+
+  std::int64_t cumulative_bytes_read() const {
+    return cumulative_bytes_read_.load(std::memory_order_relaxed);
+  }
+  std::uint64_t descriptor_uid() const { return descriptor_uid_; }
+
+  void CheckStreamWatchdog(std::int64_t now_ns);
+
+  void SeedInitialMetadata(google::storage::v2::Object metadata);
+
+  google::storage::v2::BidiReadObjectSpec GetResolvedSpec() const;
+
+  void SetCacheCallbacks(
+      std::function<void()> on_parked_disconnect,
+      std::function<void(google::storage::v2::BidiReadHandle, std::string)>
+          on_handle_updated);
+
+  enum class ParkOutcome {
+    kParkedClean,
+    kEvictCancelledOrClosed,
+    kEvictDirty,
+  };
+
+  ParkOutcome TryParkAfterCheckout(
+      bool caller_marked_dirty,
+      std::vector<std::shared_ptr<OpenStream>>* extra_streams_to_close = nullptr);
+  bool TryUnparkForCheckout();
+  std::vector<std::shared_ptr<OpenStream>> ShutdownGracefully(
+      CompletionQueue& cq, std::chrono::milliseconds timeout,
+      std::shared_ptr<std::atomic<std::int64_t>> timeout_cancels_counter = {});
 
  private:
   using StreamManager = MultiStreamManager<ReadStream, ReadRange>;
@@ -137,6 +188,10 @@ class ObjectDescriptorImpl
 
   void Flush(std::unique_lock<std::mutex> lk,
              std::shared_ptr<ReadStream> const& read_stream);
+  void FlushStreams(std::unique_lock<std::mutex> lk,
+                    std::vector<std::shared_ptr<ReadStream>> streams);
+  std::vector<std::shared_ptr<ReadStream>> CollectOverflowToFlushLocked();
+  void OnExtraStreamOpened(StatusOr<OpenStreamResult> result);
   void OnWrite(std::shared_ptr<ReadStream> const& read_stream,
                std::shared_ptr<OpenStream> const& stream, bool ok);
   void DoRead(std::unique_lock<std::mutex> lk,
@@ -181,8 +236,9 @@ class ObjectDescriptorImpl
 
   std::shared_ptr<storage::internal::HashFunction> CreateHashFunction(
       bool is_full_read) const;
+  // Must be invoked while holding `mu_`.
   std::unique_ptr<storage::internal::HashValidator> CreateHashValidator(
-      bool is_full_read) const;
+      bool is_full_read, std::unique_lock<std::mutex> const&) const;
 
   std::unique_ptr<storage::ResumePolicy> resume_policy_prototype_;
   OpenStreamFactory make_stream_;
@@ -228,8 +284,26 @@ class ObjectDescriptorImpl
       google::cloud::StatusOr<storage_internal::OpenStreamResult>>
       pending_stream_;
   bool cancelled_ = false;
+  bool parked_ = false;
+  bool parked_dead_ = false;
   bool has_initial_read_ranges_ = false;
   std::function<bool()> transport_ok_;
+  std::function<void()> on_parked_disconnect_;
+  std::function<void(google::storage::v2::BidiReadHandle, std::string)>
+      on_handle_updated_;
+  struct QueuedRange {
+    std::int64_t id;
+    ReadParams params;
+    std::shared_ptr<ReadRange> range;
+  };
+  std::size_t const max_ranges_per_stream_;
+  std::size_t const max_streams_per_descriptor_;
+  std::deque<QueuedRange> overflow_ranges_;
+  std::size_t opening_extra_streams_ = 0;
+
+  OpenStreamTimings const open_timings_{};
+  std::uint64_t const descriptor_uid_{0};
+  std::atomic<std::int64_t> cumulative_bytes_read_{0};
 };
 
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END

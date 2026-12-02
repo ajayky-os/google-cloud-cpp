@@ -20,6 +20,7 @@
 #include "google/cloud/storage/async/token.h"
 #include "google/cloud/status_or.h"
 #include "google/cloud/version.h"
+#include <atomic>
 #include <memory>
 #include <utility>
 
@@ -46,8 +47,8 @@ class AsyncReader {
 
   ///@{
   /// @name Move-only.
-  AsyncReader(AsyncReader&&) noexcept = default;
-  AsyncReader& operator=(AsyncReader&&) noexcept = default;
+  AsyncReader(AsyncReader&&) noexcept;
+  AsyncReader& operator=(AsyncReader&&) noexcept;
   AsyncReader(AsyncReader const&) = delete;
   AsyncReader& operator=(AsyncReader const&) = delete;
   ///@}
@@ -95,7 +96,8 @@ class AsyncReader {
 
  private:
   std::unique_ptr<AsyncReaderConnection> impl_;
-  bool finished_ = false;
+  std::shared_ptr<std::atomic<bool>> finished_ =
+      std::make_shared<std::atomic<bool>>(false);
 };
 
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END

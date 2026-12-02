@@ -78,7 +78,27 @@ Options DefaultOptionsAsync(Options opts) {
           .set<storage::EnableCrc32cValidationOption>(true)
           .set<storage::MaximumRangeSizeOption>(128 * 1024 * 1024L)
           .set<storage::EnableMultiStreamOptimizationOption>(true)
-          .set<storage_experimental::OTelSpanEnrichmentOption>(true));
+          .set<storage_experimental::OTelSpanEnrichmentOption>(true)
+          .set<storage_experimental::EnableReadHedgingOption>(false)
+          .set<storage_experimental::ReadHedgeRateLimitOption>(0.0)
+          .set<storage_experimental::MaxConcurrentHedgesOption>(0)
+          .set<storage_experimental::MaxTotalHedgesOption>(0)
+          .set<storage_experimental::MaximumHedgeBufferOption>(64 * 1024 * 1024)
+          .set<storage_experimental::ReadHedgeDelayOption>(
+              std::chrono::milliseconds(500))
+          .set<storage_experimental::MaxReadHedgesOption>(2)
+          .set<storage_experimental::EnableBidiOpenCacheOption>(false)
+          .set<storage_experimental::BidiOpenCacheMaxEntriesOption>(10'000)
+          .set<storage_experimental::BidiOpenCacheMaxStreamsOption>(256)
+          .set<storage_experimental::BidiOpenCacheMaxIdleStreamsPerObjectOption>(
+              8)
+          .set<storage_experimental::BidiOpenCacheHandleTtlOption>(
+              std::chrono::milliseconds(300'000))
+          .set<storage_experimental::BidiOpenCacheIdleStreamTtlOption>(
+              std::chrono::milliseconds(60'000))
+          .set<storage_experimental::BidiOpenCacheBackgroundRefreshOption>(
+              false)
+          .set<storage_experimental::BidiOpenCacheBypassOption>(false));
   return Adjust(DefaultOptionsGrpc(std::move(opts)));
 }
 

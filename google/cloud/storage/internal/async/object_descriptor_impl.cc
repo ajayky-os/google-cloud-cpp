@@ -30,12 +30,18 @@
 #include "google/cloud/storage/internal/retry_logging.h"
 #include "google/cloud/storage/options.h"
 #include "google/cloud/grpc_error_delegate.h"
+#include "google/cloud/internal/getenv.h"
 #include "google/cloud/internal/opentelemetry.h"
 #include "google/rpc/status.pb.h"
 #include <algorithm>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <memory>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace google {
 namespace cloud {
@@ -43,6 +49,88 @@ namespace storage_internal {
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_BEGIN
 
 namespace {
+
+constexpr std::int64_t kActiveStreamStallResumeNs = 3'000'000'000LL;  // 3.0 s
+constexpr std::int64_t kIdleSecondaryStreamPruneNs = 5'000'000'000LL; // 5.0 s
+
+std::atomic<std::int64_t> g_active_stall_resumes{0};
+std::atomic<std::int64_t> g_idle_secondary_prunes{0};
+
+struct ActiveStreamWatchdogState {
+  std::mutex mu;
+  std::condition_variable cv;
+  bool shutdown = false;
+  std::vector<std::weak_ptr<ObjectDescriptorImpl>> descriptors;
+};
+
+class ActiveStreamStallWatchdog {
+ public:
+  static ActiveStreamStallWatchdog& Instance() {
+    static ActiveStreamStallWatchdog instance;
+    return instance;
+  }
+
+  void Register(std::weak_ptr<ObjectDescriptorImpl> desc) {
+    bool notify = false;
+    {
+      std::lock_guard<std::mutex> lk(state_->mu);
+      if (state_->shutdown) return;
+      notify = state_->descriptors.empty();
+      state_->descriptors.push_back(std::move(desc));
+    }
+    if (notify) state_->cv.notify_one();
+  }
+
+ private:
+  ActiveStreamStallWatchdog()
+      : state_(std::make_shared<ActiveStreamWatchdogState>()),
+        thread_([state = state_] { Run(state); }) {}
+
+  ~ActiveStreamStallWatchdog() {
+    {
+      std::lock_guard<std::mutex> lk(state_->mu);
+      state_->shutdown = true;
+    }
+    state_->cv.notify_all();
+    if (thread_.joinable()) thread_.detach();
+  }
+
+  static void Run(std::shared_ptr<ActiveStreamWatchdogState> const& state) {
+    std::unique_lock<std::mutex> lk(state->mu);
+    while (!state->shutdown) {
+      if (state->descriptors.empty()) {
+        state->cv.wait(
+            lk, [&] { return state->shutdown || !state->descriptors.empty(); });
+        continue;
+      }
+      state->cv.wait_for(lk, std::chrono::milliseconds(250),
+                         [&] { return state->shutdown; });
+      if (state->shutdown) break;
+
+      std::vector<std::shared_ptr<ObjectDescriptorImpl>> live;
+      live.reserve(state->descriptors.size());
+      auto out = state->descriptors.begin();
+      for (auto& w : state->descriptors) {
+        if (auto sp = w.lock()) {
+          live.push_back(std::move(sp));
+          *out++ = std::move(w);
+        }
+      }
+      state->descriptors.erase(out, state->descriptors.end());
+      lk.unlock();
+
+      auto const now_ns = ReadStream::NowSteadyNs();
+      for (auto& d : live) {
+        d->CheckStreamWatchdog(now_ns);
+      }
+      live.clear();
+      lk.lock();
+    }
+  }
+
+  std::shared_ptr<ActiveStreamWatchdogState> state_;
+  std::thread thread_;
+};
 
 enum class InitialReadRangesCacheStatus {
   kNone,
@@ -63,6 +151,20 @@ absl::string_view CacheStatusToString(InitialReadRangesCacheStatus status) {
       return "";
   }
   return "INVALID_STATUS";
+}
+
+std::atomic<std::uint64_t> g_next_descriptor_uid{1};
+
+std::size_t ParseEnvSizeClamped(char const* name, std::size_t default_val,
+                                std::size_t min_val, std::size_t max_val) {
+  auto v = google::cloud::internal::GetEnv(name);
+  if (!v.has_value() || v->empty()) return default_val;
+  char* end = nullptr;
+  unsigned long long parsed = std::strtoull(v->c_str(), &end, 10);
+  if (end == v->c_str()) return default_val;
+  if (parsed < min_val) return min_val;
+  if (parsed > max_val) return max_val;
+  return static_cast<std::size_t>(parsed);
 }
 
 }  // namespace
@@ -86,14 +188,21 @@ ObjectDescriptorImpl::ObjectDescriptorImpl(
     OpenStreamFactory make_stream, OpenStreamFactory make_clean_resume_stream,
     google::storage::v2::BidiReadObjectSpec read_object_spec,
     std::shared_ptr<OpenStream> stream, Options options,
-    std::function<bool()> transport_ok)
+    std::function<bool()> transport_ok, OpenStreamTimings open_timings)
     : resume_policy_prototype_(std::move(resume_policy)),
       make_stream_(std::move(make_stream)),
       make_clean_resume_stream_(std::move(make_clean_resume_stream)),
       read_object_spec_(std::move(read_object_spec)),
       options_(std::move(options)),
       has_initial_read_ranges_(options_.has<ReadRangesOption>()),
-      transport_ok_(std::move(transport_ok)) {
+      transport_ok_(std::move(transport_ok)),
+      max_ranges_per_stream_(
+          ParseEnvSizeClamped("GCS_BIDI_MAX_RANGES_PER_STREAM", 0, 0, 64)),
+      max_streams_per_descriptor_(
+          ParseEnvSizeClamped("GCS_BIDI_MAX_STREAMS_PER_DESC", 8, 1, 32)),
+      open_timings_(std::move(open_timings)),
+      descriptor_uid_(
+          g_next_descriptor_uid.fetch_add(1, std::memory_order_relaxed)) {
   auto initial_read_stream = std::make_shared<ReadStream>(
       std::move(stream), resume_policy_prototype_->clone());
   // Notify the resume policy that the initial stream was established
@@ -140,36 +249,269 @@ ObjectDescriptorImpl::~ObjectDescriptorImpl() { Cancel(); }
 
 void ObjectDescriptorImpl::Start(
     google::storage::v2::BidiReadObjectResponse first_response) {
+  ActiveStreamStallWatchdog::Instance().Register(WeakFromThis());
   std::unique_lock<std::mutex> lk(mu_);
   auto it = stream_manager_->GetFirstStream();
   if (it == stream_manager_->End()) return;
   std::shared_ptr<ReadStream> read_stream = it->stream;
   std::shared_ptr<OpenStream> current_stream = read_stream->stream;
+  if (current_stream) {
+    current_stream->SetReadActive(!it->active_ranges.empty() ||
+                                  !unclaimed_ranges_.empty());
+  }
   lk.unlock();
   OnRead(read_stream, current_stream, std::move(first_response));
-  // Acquire lock and queue the background stream if multi-stream optimization
-  // is enabled.
-  if (options_.get<storage::EnableMultiStreamOptimizationOption>()) {
-    lk.lock();
-    AssurePendingStreamQueued(lk);
-  }
+  // Fix b/589780562: Do NOT eagerly open a 2nd spare stream (`pending_stream_`)
+  // in `Start()`. Spare streams are opened lazily only if
+  // `MakeSubsequentStream()` is actually invoked.
 }
 
 bool ObjectDescriptorImpl::IsOpen() const {
   {
     std::scoped_lock<std::mutex> lk(mu_);
-    if (cancelled_) return false;
+    if (cancelled_ || parked_dead_) return false;
     if (stream_manager_->Empty()) return false;
   }
   return !transport_ok_ || transport_ok_();
 }
 
+storage::ObjectDescriptorConnection::OpenTimings
+ObjectDescriptorImpl::GetOpenTimings() const {
+  storage::ObjectDescriptorConnection::OpenTimings t{};
+  t.start_ns = open_timings_.start_ns;
+  t.write_ns = open_timings_.write_ns;
+  t.reply_ns = open_timings_.reply_ns;
+  t.wire_rpc_issued = open_timings_.wire_rpc_issued;
+  t.cache_outcome = open_timings_.cache_outcome;
+  t.cache_lookup_ns = open_timings_.cache_lookup_ns;
+  t.peer = open_timings_.peer;
+  t.stream_uid =
+      open_timings_.stream_uid != 0 ? open_timings_.stream_uid : descriptor_uid_;
+  t.stream_age_ms = open_timings_.stream_age_ms;
+  t.stream_idle_ms = open_timings_.stream_idle_ms;
+  t.stream_reuse_count = open_timings_.stream_reuse_count;
+  t.stream_bytes_before = open_timings_.stream_bytes_before;
+  t.channel_age_at_open_ms = open_timings_.channel_age_at_open_ms;
+  t.forced_reopen = open_timings_.forced_reopen;
+  t.avoided_peer = open_timings_.avoided_peer;
+  return t;
+}
+
 void ObjectDescriptorImpl::Cancel() {
+  std::vector<std::shared_ptr<ReadRange>> ranges_to_notify;
+  // Streams are cancelled only after `mu_` is released: a transport may
+  // complete a pending Read()/Write() inline from Cancel(), and those
+  // completions (OnRead/OnWrite) re-acquire `mu_`.
+  std::vector<std::shared_ptr<ReadStream>> streams_to_cancel;
+  google::cloud::future<
+      google::cloud::StatusOr<storage_internal::OpenStreamResult>>
+      pending_to_cancel;
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (cancelled_) return;
+    cancelled_ = true;
+    parked_ = false;
+    if (stream_manager_) {
+      for (auto it = stream_manager_->GetFirstStream();
+           it != stream_manager_->End(); ++it) {
+        for (auto& kv : it->active_ranges) {
+          if (kv.second) ranges_to_notify.push_back(std::move(kv.second));
+        }
+        it->active_ranges.clear();
+        if (it->stream) streams_to_cancel.push_back(it->stream);
+      }
+    }
+    for (auto& kv : prewarmed_ranges_) {
+      if (kv.second.range) {
+        ranges_to_notify.push_back(std::move(kv.second.range));
+      }
+    }
+    prewarmed_ranges_.clear();
+    unclaimed_ranges_.clear();
+    total_prewarmed_bytes_buffered_ = 0;
+    for (auto& qr : overflow_ranges_) {
+      if (qr.range) ranges_to_notify.push_back(std::move(qr.range));
+    }
+    overflow_ranges_.clear();
+    pending_to_cancel = std::move(pending_stream_);
+  }
+  for (auto& s : streams_to_cancel) s->Cancel();
+  if (pending_to_cancel.valid()) {
+    pending_to_cancel.cancel();
+    (void)pending_to_cancel.then([](auto f) {
+      auto r = f.get();
+      if (r && r->stream) r->stream->Cancel();
+    });
+  }
+  if (!ranges_to_notify.empty()) {
+    auto const err = google::cloud::internal::CancelledError(
+        "ObjectDescriptor cancelled", GCP_ERROR_INFO());
+    for (auto const& range : ranges_to_notify) {
+      range->OnFinish(err);
+    }
+  }
+}
+
+void ObjectDescriptorImpl::SeedInitialMetadata(
+    google::storage::v2::Object metadata) {
   std::unique_lock<std::mutex> lk(mu_);
-  if (cancelled_) return;
-  cancelled_ = true;
-  if (stream_manager_) stream_manager_->CancelAll();
-  if (pending_stream_.valid()) pending_stream_.cancel();
+  if (read_object_spec_.generation() == 0 && metadata.generation() > 0) {
+    read_object_spec_.set_generation(metadata.generation());
+  }
+  metadata_ = std::move(metadata);
+}
+
+google::storage::v2::BidiReadObjectSpec ObjectDescriptorImpl::GetResolvedSpec()
+    const {
+  std::scoped_lock<std::mutex> lk(mu_);
+  return read_object_spec_;
+}
+
+void ObjectDescriptorImpl::SetCacheCallbacks(
+    std::function<void()> on_parked_disconnect,
+    std::function<void(google::storage::v2::BidiReadHandle, std::string)>
+        on_handle_updated) {
+  std::scoped_lock<std::mutex> lk(mu_);
+  on_parked_disconnect_ = std::move(on_parked_disconnect);
+  on_handle_updated_ = std::move(on_handle_updated);
+}
+
+ObjectDescriptorImpl::ParkOutcome ObjectDescriptorImpl::TryParkAfterCheckout(
+    bool caller_marked_dirty,
+    std::vector<std::shared_ptr<OpenStream>>* extra_streams_to_close) {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (cancelled_ || parked_dead_ || !stream_manager_ ||
+      stream_manager_->Empty()) {
+    return ParkOutcome::kEvictCancelledOrClosed;
+  }
+  if (caller_marked_dirty || !overflow_ranges_.empty() ||
+      opening_extra_streams_ > 0 || !prewarmed_ranges_.empty() ||
+      !unclaimed_ranges_.empty()) {
+    return ParkOutcome::kEvictDirty;
+  }
+  std::size_t const max_kept_streams =
+      (max_ranges_per_stream_ > 0 &&
+       options_.get<storage::EnableMultiStreamOptimizationOption>())
+          ? std::min<std::size_t>(4, max_streams_per_descriptor_)
+          : std::size_t{1};
+  if (stream_manager_->Size() > 1) {
+    if (stream_manager_->Size() > max_kept_streams &&
+        extra_streams_to_close == nullptr) {
+      return ParkOutcome::kEvictDirty;
+    }
+    for (auto sit = stream_manager_->GetFirstStream();
+         sit != stream_manager_->End(); ++sit) {
+      if (!sit->stream || !sit->stream->stream) {
+        return ParkOutcome::kEvictDirty;
+      }
+      stream_manager_->CleanupDoneRanges(sit);
+      auto const& rs_check = sit->stream;
+      if (rs_check->resuming || rs_check->finishing || rs_check->closing_idle ||
+          !sit->active_ranges.empty() ||
+          !rs_check->next_request.read_ranges().empty()) {
+        return ParkOutcome::kEvictDirty;
+      }
+    }
+    std::size_t kept = 0;
+    for (auto sit = stream_manager_->GetFirstStream();
+         sit != stream_manager_->End();) {
+      auto next_it = std::next(sit);
+      if (kept < max_kept_streams) {
+        ++kept;
+      } else {
+        if (sit->stream && sit->stream->stream) {
+          extra_streams_to_close->push_back(sit->stream->stream);
+        }
+        (void)stream_manager_->ExtractStreamRanges(sit);
+      }
+      sit = next_it;
+    }
+  }
+  for (auto it = stream_manager_->GetFirstStream();
+       it != stream_manager_->End(); ++it) {
+    if (!it->stream || !it->stream->stream) {
+      return ParkOutcome::kEvictCancelledOrClosed;
+    }
+    stream_manager_->CleanupDoneRanges(it);
+    auto const& rs = it->stream;
+    if (rs->resuming || rs->finishing || rs->closing_idle ||
+        !it->active_ranges.empty() || !rs->next_request.read_ranges().empty()) {
+      return ParkOutcome::kEvictDirty;
+    }
+  }
+  parked_ = true;
+  for (auto it = stream_manager_->GetFirstStream();
+       it != stream_manager_->End(); ++it) {
+    it->stream->stream->SetReadActive(false);
+  }
+  return ParkOutcome::kParkedClean;
+}
+
+bool ObjectDescriptorImpl::TryUnparkForCheckout() {
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (cancelled_ || parked_dead_ || !stream_manager_ ||
+        stream_manager_->Empty()) {
+      return false;
+    }
+    for (auto it = stream_manager_->GetFirstStream();
+         it != stream_manager_->End(); ++it) {
+      if (!it->stream || !it->stream->stream || it->stream->resuming ||
+          it->stream->finishing || it->stream->closing_idle) {
+        return false;
+      }
+    }
+    parked_ = false;
+    auto const now_ns = ReadStream::NowSteadyNs();
+    for (auto it = stream_manager_->GetFirstStream();
+         it != stream_manager_->End(); ++it) {
+      it->stream->last_activity_ns.store(now_ns, std::memory_order_relaxed);
+      it->stream->resume_policy = resume_policy_prototype_->clone();
+      it->stream->resume_policy->OnStartSuccess();
+      it->stream->resume_count = 0;
+    }
+  }
+  if (transport_ok_ && !transport_ok_()) {
+    Cancel();
+    return false;
+  }
+  return true;
+}
+
+std::vector<std::shared_ptr<OpenStream>>
+ObjectDescriptorImpl::ShutdownGracefully(
+    CompletionQueue& cq, std::chrono::milliseconds timeout,
+    std::shared_ptr<std::atomic<std::int64_t>> timeout_cancels_counter) {
+  std::vector<std::shared_ptr<OpenStream>> streams;
+  google::cloud::future<
+      google::cloud::StatusOr<storage_internal::OpenStreamResult>>
+      pending_to_cancel;
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (cancelled_) return streams;
+    cancelled_ = true;
+    parked_ = false;
+    if (stream_manager_) {
+      for (auto it = stream_manager_->GetFirstStream();
+           it != stream_manager_->End(); ++it) {
+        if (it->stream && it->stream->stream) {
+          streams.push_back(it->stream->stream);
+        }
+      }
+    }
+    pending_to_cancel = std::move(pending_stream_);
+  }
+  if (pending_to_cancel.valid()) {
+    pending_to_cancel.cancel();
+    (void)pending_to_cancel.then([](auto f) {
+      auto r = f.get();
+      if (r && r->stream) r->stream->Cancel();
+    });
+  }
+  for (auto& s : streams) {
+    s->CloseGracefully(cq, timeout, timeout_cancels_counter);
+  }
+  return streams;
 }
 
 std::optional<google::storage::v2::Object> ObjectDescriptorImpl::metadata()
@@ -201,7 +543,7 @@ void ObjectDescriptorImpl::MakeSubsequentStream() {
           [](StreamManager::Stream const& s) {
             auto const* rs = s.stream.get();
             return rs != nullptr && s.active_ranges.empty() &&
-                   !rs->write_pending && !rs->resuming;
+                   !rs->write_pending && !rs->resuming && !rs->closing_idle;
           })) {
     return;
   }
@@ -245,26 +587,13 @@ void ObjectDescriptorImpl::MakeSubsequentStream() {
 
 std::unique_ptr<storage::AsyncReaderConnection> ObjectDescriptorImpl::Read(
     ReadParams p) {
-  // Full-object checksum validation (both CRC32C and MD5) is only supported for
-  // full-object reads (starting at offset 0 and reading the entire object) of
-  // finalized objects.
-  //
-  // For unfinalized objects, full-object checksum validation is bypassed
-  // because the object size and checksums can dynamically change as data is
-  // appended, while chunk-level CRC32C validation continues to protect data on
-  // the wire.
-  //
-  // Note that MD5 validation is not supported for partial/ranged reads because
-  // GCS does not compute or send chunk-level MD5 checksums (unlike CRC32C,
-  // which is validated per-chunk on the gRPC layer).
-  bool const is_finalized =
-      metadata_.has_value() && metadata_->has_finalize_time();
-  bool const is_full_read = is_finalized && (p.start == 0) &&
-                            (p.length == 0 || p.length >= metadata_->size());
+  return ReadWithLease(p, shared_from_this(), {});
+}
 
-  auto hash_function = CreateHashFunction(is_full_read);
-  auto hash_validator = CreateHashValidator(is_full_read);
-
+std::unique_ptr<storage::AsyncReaderConnection>
+ObjectDescriptorImpl::ReadWithLease(ReadParams p,
+                                    std::shared_ptr<void> keep_alive,
+                                    std::function<void()> on_reader_cancel) {
   // Calculate the download limit (number of bytes to read) based on GCS range
   // read options:
   // 1. If `p.start < 0`, this is a tail read (ReadLast). The limit is the
@@ -284,10 +613,6 @@ std::unique_ptr<storage::AsyncReaderConnection> ObjectDescriptorImpl::Read(
   } else if (p.length > 0) {
     limit = p.length;
   }
-
-  auto range = std::make_shared<ReadRange>(
-      p.start, limit, hash_function, std::move(hash_validator),
-      read_object_spec_.bucket(), read_object_spec_.object());
 
   std::unique_lock<std::mutex> lk(mu_);
   // Check if this range matches a pre-warmed range.
@@ -312,10 +637,14 @@ std::unique_ptr<storage::AsyncReaderConnection> ObjectDescriptorImpl::Read(
     lk.unlock();
     if (!internal::TracingEnabled(options_)) {
       return std::unique_ptr<storage::AsyncReaderConnection>(
-          std::make_unique<ObjectDescriptorReader>(std::move(prewarmed.range)));
+          std::make_unique<ObjectDescriptorReader>(
+              std::move(prewarmed.range), std::move(keep_alive),
+              std::move(on_reader_cancel)));
     }
-    return MakeTracingObjectDescriptorReader(std::move(prewarmed.range),
-                                             CacheStatusToString(cache_status));
+    return MakeTracingObjectDescriptorReader(
+        std::move(prewarmed.range), CacheStatusToString(cache_status),
+        opentelemetry::trace::Tracer::GetCurrentSpan(), std::move(keep_alive),
+        std::move(on_reader_cancel));
   }
 
   // If not hit, check if it was evicted earlier due to pacing.
@@ -323,33 +652,132 @@ std::unique_ptr<storage::AsyncReaderConnection> ObjectDescriptorImpl::Read(
     cache_status = InitialReadRangesCacheStatus::kEvicted;
   }
 
+  // Full-object checksum validation (both CRC32C and MD5) is only supported for
+  // full-object reads (starting at offset 0 and reading the entire object) of
+  // finalized objects.
+  //
+  // For unfinalized objects, full-object checksum validation is bypassed
+  // because the object size and checksums can dynamically change as data is
+  // appended, while chunk-level CRC32C validation continues to protect data on
+  // the wire.
+  //
+  // Note that MD5 validation is not supported for partial/ranged reads because
+  // GCS does not compute or send chunk-level MD5 checksums (unlike CRC32C,
+  // which is validated per-chunk on the gRPC layer).
+  bool const is_finalized =
+      metadata_.has_value() && metadata_->has_finalize_time();
+  bool const is_full_read = is_finalized && (p.start == 0) &&
+                            (p.length == 0 || p.length >= metadata_->size());
+
+  auto hash_function = CreateHashFunction(is_full_read);
+  auto hash_validator = CreateHashValidator(is_full_read, lk);
+
+  auto range = std::make_shared<ReadRange>(
+      p.start, limit, std::move(hash_function), std::move(hash_validator),
+      read_object_spec_.bucket(), read_object_spec_.object());
+
   if (stream_manager_->Empty()) {
     lk.unlock();
     range->OnFinish(Status(StatusCode::kFailedPrecondition,
                            "Cannot read object, all streams failed"));
     if (!internal::TracingEnabled(options_)) {
       return std::unique_ptr<storage::AsyncReaderConnection>(
-          std::make_unique<ObjectDescriptorReader>(std::move(range)));
+          std::make_unique<ObjectDescriptorReader>(std::move(range),
+                                                   std::move(keep_alive)));
     }
-    return MakeTracingObjectDescriptorReader(std::move(range),
-                                             CacheStatusToString(cache_status));
+    return MakeTracingObjectDescriptorReader(
+        std::move(range), CacheStatusToString(cache_status),
+        opentelemetry::trace::Tracer::GetCurrentSpan(), std::move(keep_alive));
   }
 
   // Prioritize selecting a healthy stream that is not undergoing reconnection.
-  // If all streams are currently reconnecting, fall back to the least busy
-  // resuming stream so that the range is queued in next_request and dispatched
-  // upon reconnection completion in OnResume().
+  // When multi-stream with max_ranges_per_stream_ is enabled, pack up to
+  // max_ranges_per_stream_ ranges onto each stream before spilling onto a
+  // subsequent stream (and open extra streams on demand up to
+  // max_streams_per_descriptor_).
+  if (max_ranges_per_stream_ > 0 &&
+      options_.get<storage::EnableMultiStreamOptimizationOption>()) {
+    auto it = stream_manager_->End();
+    std::size_t total_active = 0;
+    for (auto sit = stream_manager_->GetFirstStream();
+         sit != stream_manager_->End(); ++sit) {
+      auto const* rs = sit->stream.get();
+      if (rs == nullptr || rs->resuming || rs->closing_idle) continue;
+      stream_manager_->CleanupDoneRanges(sit);
+      total_active += sit->active_ranges.size();
+      if (it == stream_manager_->End() &&
+          sit->active_ranges.size() < max_ranges_per_stream_) {
+        it = sit;
+      }
+    }
+    std::int64_t const id = ++read_id_generator_;
+    if (it != stream_manager_->End()) {
+      std::shared_ptr<ReadStream> read_stream = it->stream;
+      bool const was_empty = it->active_ranges.empty();
+      it->active_ranges.emplace(id, range);
+      if (was_empty && read_stream) {
+        read_stream->last_activity_ns.store(ReadStream::NowSteadyNs(),
+                                            std::memory_order_relaxed);
+        if (read_stream->stream) {
+          read_stream->stream->SetReadActive(true);
+        }
+      }
+      auto& read_range = *read_stream->next_request.add_read_ranges();
+      read_range.set_read_id(id);
+      read_range.set_read_offset(p.start);
+      read_range.set_read_length(p.length);
+      Flush(std::move(lk), read_stream);
+    } else {
+      overflow_ranges_.push_back(QueuedRange{id, p, range});
+      std::size_t const total_load = total_active + overflow_ranges_.size();
+      std::size_t const needed_streams = std::min<std::size_t>(
+          max_streams_per_descriptor_,
+          (total_load + max_ranges_per_stream_ - 1) / max_ranges_per_stream_);
+      bool launch_extra = false;
+      google::storage::v2::BidiReadObjectRequest extra_req;
+      if (stream_manager_->Size() + opening_extra_streams_ < needed_streams) {
+        ++opening_extra_streams_;
+        *extra_req.mutable_read_object_spec() = read_object_spec_;
+        launch_extra = true;
+      }
+      lk.unlock();
+      if (launch_extra) {
+        make_stream_(std::move(extra_req)).then([w = WeakFromThis()](auto f) {
+          if (auto self = w.lock()) self->OnExtraStreamOpened(f.get());
+        });
+      }
+    }
+    if (!internal::TracingEnabled(options_)) {
+      return std::unique_ptr<storage::AsyncReaderConnection>(
+          std::make_unique<ObjectDescriptorReader>(
+              std::move(range), std::move(keep_alive),
+              std::move(on_reader_cancel)));
+    }
+    return MakeTracingObjectDescriptorReader(
+        std::move(range), CacheStatusToString(cache_status),
+        opentelemetry::trace::Tracer::GetCurrentSpan(), std::move(keep_alive),
+        std::move(on_reader_cancel));
+  }
+
   auto it =
       stream_manager_->GetLeastBusyStream([](StreamManager::Stream const& s) {
         auto const* rs = s.stream.get();
-        return rs != nullptr && !rs->resuming;
+        return rs != nullptr && !rs->resuming && !rs->closing_idle;
       });
   if (it == stream_manager_->End()) {
     it = stream_manager_->GetLeastBusyStream();
   }
   std::shared_ptr<ReadStream> read_stream = it->stream;
+  bool const was_empty = it->active_ranges.empty();
   std::int64_t const id = ++read_id_generator_;
   it->active_ranges.emplace(id, range);
+  if (was_empty && read_stream) {
+    read_stream->last_activity_ns.store(ReadStream::NowSteadyNs(),
+                                        std::memory_order_relaxed);
+    if (read_stream->stream) {
+      read_stream->stream->SetReadActive(true);
+    }
+  }
   auto& read_range = *read_stream->next_request.add_read_ranges();
   read_range.set_read_id(id);
   read_range.set_read_offset(p.start);
@@ -358,10 +786,14 @@ std::unique_ptr<storage::AsyncReaderConnection> ObjectDescriptorImpl::Read(
 
   if (!internal::TracingEnabled(options_)) {
     return std::unique_ptr<storage::AsyncReaderConnection>(
-        std::make_unique<ObjectDescriptorReader>(std::move(range)));
+        std::make_unique<ObjectDescriptorReader>(
+            std::move(range), std::move(keep_alive),
+            std::move(on_reader_cancel)));
   }
-  return MakeTracingObjectDescriptorReader(std::move(range),
-                                           CacheStatusToString(cache_status));
+  return MakeTracingObjectDescriptorReader(
+      std::move(range), CacheStatusToString(cache_status),
+      opentelemetry::trace::Tracer::GetCurrentSpan(), std::move(keep_alive),
+      std::move(on_reader_cancel));
 }
 
 std::shared_ptr<storage::internal::HashFunction>
@@ -395,7 +827,8 @@ ObjectDescriptorImpl::CreateHashFunction(bool is_full_read) const {
 }
 
 std::unique_ptr<storage::internal::HashValidator>
-ObjectDescriptorImpl::CreateHashValidator(bool is_full_read) const {
+ObjectDescriptorImpl::CreateHashValidator(
+    bool is_full_read, std::unique_lock<std::mutex> const&) const {
   if (!is_full_read) {
     return storage::internal::CreateNullHashValidator();
   }
@@ -419,7 +852,7 @@ ObjectDescriptorImpl::CreateHashValidator(bool is_full_read) const {
 
   // Process the expected hashes from metadata
   storage::internal::HashValues hashes;
-  if (metadata_->has_checksums()) {
+  if (metadata_.has_value() && metadata_->has_checksums()) {
     auto const& checksums = metadata_->checksums();
     if (checksums.has_crc32c()) {
       hashes =
@@ -512,12 +945,27 @@ void ObjectDescriptorImpl::OnRead(
   it->stream->read_pending = false;
 
   if (!response) return DoFinish(std::move(lk), read_stream, stream);
+  it->stream->last_activity_ns.store(ReadStream::NowSteadyNs(),
+                                     std::memory_order_relaxed);
   if (response->has_metadata()) {
     metadata_ = std::move(*response->mutable_metadata());
+    if (read_object_spec_.generation() == 0 && metadata_->generation() > 0) {
+      read_object_spec_.set_generation(metadata_->generation());
+    }
   }
-  if (response->has_read_handle()) {
+  std::function<void(google::storage::v2::BidiReadHandle, std::string)>
+      handle_cb;
+  google::storage::v2::BidiReadHandle updated_handle;
+  std::string updated_routing_token;
+  if (response->has_read_handle() &&
+      !response->read_handle().handle().empty()) {
     *read_object_spec_.mutable_read_handle() =
         std::move(*response->mutable_read_handle());
+    if (on_handle_updated_) {
+      handle_cb = on_handle_updated_;
+      updated_handle = read_object_spec_.read_handle();
+      updated_routing_token = read_object_spec_.routing_token();
+    }
   }
   auto copy = it->active_ranges;
   bool is_transcoded = false;
@@ -529,6 +977,9 @@ void ObjectDescriptorImpl::OnRead(
   // Release the lock while notifying the ranges. The notifications may trigger
   // application code, and that code may callback on this class.
   lk.unlock();
+  if (handle_cb) {
+    handle_cb(std::move(updated_handle), std::move(updated_routing_token));
+  }
 
   for (auto& range_data : *response->mutable_object_data_ranges()) {
     std::int64_t id = range_data.read_range().read_id();
@@ -537,6 +988,8 @@ void ObjectDescriptorImpl::OnRead(
 
     auto range = l->second;
     std::size_t chunk_size = range_data.checksummed_data().content().size();
+    cumulative_bytes_read_.fetch_add(static_cast<std::int64_t>(chunk_size),
+                                     std::memory_order_relaxed);
 
     bool evict = false;
     lk.lock();
@@ -567,7 +1020,19 @@ void ObjectDescriptorImpl::OnRead(
   auto it_final = stream_manager_->Find(read_stream);
   if (it_final == stream_manager_->End() || !it_final->stream) return;
   stream_manager_->CleanupDoneRanges(it_final);
+  std::vector<std::shared_ptr<ReadStream>> overflow_to_flush;
+  if (!overflow_ranges_.empty() && max_ranges_per_stream_ > 0) {
+    overflow_to_flush = CollectOverflowToFlushLocked();
+  }
+  if (it_final->stream->stream) {
+    it_final->stream->stream->SetReadActive(
+        !it_final->active_ranges.empty() || !unclaimed_ranges_.empty());
+  }
   DoRead(std::move(lk), read_stream);
+  if (!overflow_to_flush.empty()) {
+    FlushStreams(std::unique_lock<std::mutex>(mu_),
+                 std::move(overflow_to_flush));
+  }
 }
 
 bool ObjectDescriptorImpl::ApplyPacingAndCheckEviction(std::int64_t id,
@@ -611,6 +1076,7 @@ void ObjectDescriptorImpl::DoFinish(
     return;
   }
   it->stream->read_pending = false;
+  it->stream->finishing = true;
   // Assign CurrentStream to a temporary variable to prevent
   // lifetime extension which can cause the lock to be held until the
   // end of the block.
@@ -637,6 +1103,35 @@ void ObjectDescriptorImpl::OnFinish(
         it->stream->stream != stream) {
       return;
     }
+    if (parked_) {
+      // Suppress phantom OnFinish -> Resume() when parked in BidiOpenCache.
+      // Release mu_ before notifying ranges or cache callbacks.
+      auto ranges = stream_manager_->ExtractStreamRanges(it);
+      std::function<void()> cb;
+      if (stream_manager_->Empty()) {
+        parked_dead_ = true;
+        cb = on_parked_disconnect_;
+      }
+      lk.unlock();
+      for (auto const& kv : ranges) {
+        if (kv.second) kv.second->OnFinish(status);
+      }
+      if (cb) cb();
+      return;
+    }
+    // CPP-4: Prune idle secondary streams without resuming, while always
+    // keeping at least 1 stream in stream_manager_ so Empty() is never true.
+    if (it->active_ranges.empty() && !it->stream->write_pending &&
+        it->stream->next_request.read_ranges().empty() &&
+        stream_manager_->Size() > 1) {
+      auto ranges = stream_manager_->ExtractStreamRanges(it);
+      lk.unlock();
+      for (auto const& kv : ranges) {
+        if (kv.second) kv.second->OnFinish(Status{});
+      }
+      return;
+    }
+    it->stream->closing_idle = false;
   }
   auto proto_status = ExtractGrpcStatus(status);
 
@@ -644,19 +1139,37 @@ void ObjectDescriptorImpl::OnFinish(
   if (kind != ResumeKind::kNo) {
     return Resume(read_stream, status, proto_status, kind);
   }
-  std::unique_lock<std::mutex> lk(mu_);
-  // Re-verify stream identity under lock because ClassifyFinish() releases and
-  // re-acquires the mutex while notifying range callbacks, during which time
-  // another thread or callback could have modified or replaced the stream.
-  if (cancelled_) return;
-  auto it = stream_manager_->Find(read_stream);
-  if (it == stream_manager_->End() || !it->stream ||
-      it->stream->stream != stream) {
-    return;
+  std::unordered_map<std::int64_t, std::shared_ptr<ReadRange>> ranges_to_notify;
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    // Re-verify stream identity under lock because ClassifyFinish() releases
+    // and re-acquires the mutex while notifying range callbacks, during which
+    // time another thread or callback could have modified or replaced the
+    // stream.
+    if (cancelled_) return;
+    auto it = stream_manager_->Find(read_stream);
+    if (it == stream_manager_->End() || !it->stream ||
+        it->stream->stream != stream) {
+      return;
+    }
+    ranges_to_notify = stream_manager_->ExtractStreamRanges(it);
+    if (stream_manager_->Empty() && opening_extra_streams_ == 0 &&
+        !overflow_ranges_.empty()) {
+      for (auto& qr : overflow_ranges_) {
+        if (qr.range) ranges_to_notify.emplace(qr.id, std::move(qr.range));
+      }
+      overflow_ranges_.clear();
+    }
+    // Fix b/589780562: only queue a replacement if MSO is enabled and not
+    // parked.
+    if (!parked_ &&
+        options_.get<storage::EnableMultiStreamOptimizationOption>()) {
+      AssurePendingStreamQueued(lk);
+    }
   }
-  stream_manager_->RemoveStreamAndNotifyRanges(it, status);
-  // Since a stream died, we might want to ensure a replacement is queued.
-  AssurePendingStreamQueued(lk);
+  for (auto const& kv : ranges_to_notify) {
+    if (kv.second) kv.second->OnFinish(status);
+  }
 }
 
 void ObjectDescriptorImpl::Resume(
@@ -767,8 +1280,23 @@ void ObjectDescriptorImpl::OnResume(
   new_read_stream->resuming = false;
   new_read_stream->next_request = std::move(queued_request);
 
+  if (!result->resolved_spec.routing_token().empty()) {
+    *read_object_spec_.mutable_routing_token() =
+        result->resolved_spec.routing_token();
+  }
+  if (result->resolved_spec.has_read_handle() &&
+      !result->resolved_spec.read_handle().handle().empty()) {
+    *read_object_spec_.mutable_read_handle() =
+        result->resolved_spec.read_handle();
+  }
+
   it->stream = new_read_stream;
   std::shared_ptr<OpenStream> new_stream = new_read_stream->stream;
+  if (new_stream) {
+    new_stream->SetReadActive(!it->active_ranges.empty() ||
+                              !unclaimed_ranges_.empty() ||
+                              !new_read_stream->next_request.read_ranges().empty());
+  }
 
   // TODO(#15105) - this should be done without release the lock.
   // Flush any queued range requests onto the newly active stream.
@@ -826,7 +1354,236 @@ ObjectDescriptorImpl::ResumeKind ObjectDescriptorImpl::ClassifyFinish(
 }
 
 std::size_t ObjectDescriptorImpl::StreamSize() const {
+  std::scoped_lock<std::mutex> lk(mu_);
   return stream_manager_->Size();
+}
+
+std::size_t ObjectDescriptorImpl::ActiveRangesCount() const {
+  std::scoped_lock<std::mutex> lk(mu_);
+  if (!stream_manager_) return overflow_ranges_.size();
+  std::size_t total = overflow_ranges_.size();
+  for (auto it = stream_manager_->GetFirstStream();
+       it != stream_manager_->End(); ++it) {
+    stream_manager_->CleanupDoneRanges(it);
+    total += it->active_ranges.size();
+  }
+  return total;
+}
+
+std::vector<std::shared_ptr<ReadStream>>
+ObjectDescriptorImpl::CollectOverflowToFlushLocked() {
+  std::vector<std::shared_ptr<ReadStream>> to_flush;
+  if (cancelled_ || !stream_manager_ || max_ranges_per_stream_ == 0) {
+    return to_flush;
+  }
+  while (!overflow_ranges_.empty()) {
+    auto target = stream_manager_->End();
+    for (auto sit = stream_manager_->GetFirstStream();
+         sit != stream_manager_->End(); ++sit) {
+      auto const* rs = sit->stream.get();
+      if (rs == nullptr || rs->resuming || rs->closing_idle) continue;
+      stream_manager_->CleanupDoneRanges(sit);
+      if (sit->active_ranges.size() < max_ranges_per_stream_) {
+        target = sit;
+        break;
+      }
+    }
+    if (target == stream_manager_->End()) break;
+    auto qr = std::move(overflow_ranges_.front());
+    overflow_ranges_.pop_front();
+    std::shared_ptr<ReadStream> rs = target->stream;
+    bool const was_empty = target->active_ranges.empty();
+    target->active_ranges.emplace(qr.id, qr.range);
+    if (was_empty && rs) {
+      rs->last_activity_ns.store(ReadStream::NowSteadyNs(),
+                                 std::memory_order_relaxed);
+      if (rs->stream) rs->stream->SetReadActive(true);
+    }
+    auto& rr = *rs->next_request.add_read_ranges();
+    rr.set_read_id(qr.id);
+    rr.set_read_offset(qr.params.start);
+    rr.set_read_length(qr.params.length);
+    if (std::find(to_flush.begin(), to_flush.end(), rs) == to_flush.end()) {
+      to_flush.push_back(std::move(rs));
+    }
+  }
+  return to_flush;
+}
+
+void ObjectDescriptorImpl::FlushStreams(
+    std::unique_lock<std::mutex> lk,
+    std::vector<std::shared_ptr<ReadStream>> streams) {
+  if (streams.empty()) {
+    lk.unlock();
+    return;
+  }
+  for (std::size_t i = 0; i < streams.size(); ++i) {
+    std::unique_lock<std::mutex> cur =
+        (i == 0) ? std::move(lk) : std::unique_lock<std::mutex>(mu_);
+    if (cancelled_ || !stream_manager_) return;
+    if (stream_manager_->Find(streams[i]) == stream_manager_->End()) continue;
+    Flush(std::move(cur), streams[i]);
+  }
+}
+
+void ObjectDescriptorImpl::OnExtraStreamOpened(
+    StatusOr<OpenStreamResult> result) {
+  std::unique_lock<std::mutex> lk(mu_);
+  if (opening_extra_streams_ > 0) --opening_extra_streams_;
+  if (cancelled_ || parked_) {
+    lk.unlock();
+    if (result && result->stream) result->stream->Cancel();
+    return;
+  }
+  if (!result.ok()) {
+    if (stream_manager_->Empty() && opening_extra_streams_ == 0) {
+      std::vector<std::shared_ptr<ReadRange>> fail_ranges;
+      for (auto& qr : overflow_ranges_) {
+        if (qr.range) fail_ranges.push_back(std::move(qr.range));
+      }
+      overflow_ranges_.clear();
+      lk.unlock();
+      for (auto const& r : fail_ranges) r->OnFinish(result.status());
+      return;
+    }
+    // Fallback if opening an extra stream failed: drain onto least-busy stream
+    // if no other extra open is pending so no range ever stalls.
+    if (!overflow_ranges_.empty() && opening_extra_streams_ == 0 &&
+        !stream_manager_->Empty()) {
+      std::vector<std::shared_ptr<ReadStream>> to_flush;
+      while (!overflow_ranges_.empty()) {
+        auto target = stream_manager_->GetLeastBusyStream(
+            [](StreamManager::Stream const& s) {
+              auto const* rs = s.stream.get();
+              return rs != nullptr && !rs->resuming && !rs->closing_idle;
+            });
+        if (target == stream_manager_->End()) {
+          target = stream_manager_->GetLeastBusyStream();
+        }
+        auto qr = std::move(overflow_ranges_.front());
+        overflow_ranges_.pop_front();
+        std::shared_ptr<ReadStream> rs = target->stream;
+        bool const was_empty = target->active_ranges.empty();
+        target->active_ranges.emplace(qr.id, qr.range);
+        if (was_empty && rs && rs->stream) rs->stream->SetReadActive(true);
+        auto& rr = *rs->next_request.add_read_ranges();
+        rr.set_read_id(qr.id);
+        rr.set_read_offset(qr.params.start);
+        rr.set_read_length(qr.params.length);
+        if (std::find(to_flush.begin(), to_flush.end(), rs) == to_flush.end()) {
+          to_flush.push_back(std::move(rs));
+        }
+      }
+      FlushStreams(std::move(lk), std::move(to_flush));
+    }
+    return;
+  }
+
+  if (!result->resolved_spec.routing_token().empty()) {
+    *read_object_spec_.mutable_routing_token() =
+        result->resolved_spec.routing_token();
+  }
+  if (result->resolved_spec.has_read_handle() &&
+      !result->resolved_spec.read_handle().handle().empty()) {
+    *read_object_spec_.mutable_read_handle() =
+        result->resolved_spec.read_handle();
+  }
+
+  auto new_read_stream = std::make_shared<ReadStream>(
+      std::move(result->stream), resume_policy_prototype_->clone());
+  new_read_stream->resume_policy->OnStartSuccess();
+  stream_manager_->AddStream(new_read_stream);
+  auto new_stream = new_read_stream->stream;
+  auto to_flush = CollectOverflowToFlushLocked();
+  if (new_stream) {
+    auto it_new = stream_manager_->Find(new_read_stream);
+    new_stream->SetReadActive(it_new != stream_manager_->End() &&
+                              !it_new->active_ranges.empty());
+  }
+  FlushStreams(std::move(lk), std::move(to_flush));
+  OnRead(new_read_stream, new_stream, std::move(result->first_response));
+}
+
+void ObjectDescriptorImpl::CheckStreamWatchdog(std::int64_t now_ns) {
+  struct StallCancel {
+    std::shared_ptr<OpenStream> stream;
+    std::int64_t idle_ms;
+    std::size_t active_ranges;
+  };
+  std::vector<StallCancel> stalled_active;
+  std::vector<std::shared_ptr<OpenStream>> idle_secondary;
+  std::string bucket;
+  std::string object;
+
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (cancelled_ || parked_ || !stream_manager_ || stream_manager_->Empty()) {
+      return;
+    }
+
+    std::size_t remaining_non_closing = 0;
+    for (auto it = stream_manager_->GetFirstStream();
+         it != stream_manager_->End(); ++it) {
+      if (it->stream && !it->stream->closing_idle) {
+        ++remaining_non_closing;
+      }
+    }
+
+    for (auto it = stream_manager_->GetFirstStream();
+         it != stream_manager_->End(); ++it) {
+      auto const& rs = it->stream;
+      if (!rs || !rs->stream || rs->resuming || rs->closing_idle) continue;
+      auto const idle_ns =
+          now_ns - rs->last_activity_ns.load(std::memory_order_relaxed);
+      if (!it->active_ranges.empty()) {
+        if (idle_ns >= kActiveStreamStallResumeNs) {
+          rs->last_activity_ns.store(now_ns, std::memory_order_relaxed);
+          if (bucket.empty()) {
+            bucket = read_object_spec_.bucket();
+            object = read_object_spec_.object();
+          }
+          stalled_active.push_back(
+              StallCancel{rs->stream, idle_ns / 1'000'000,
+                          it->active_ranges.size()});
+        }
+      } else if (remaining_non_closing > 1 && !rs->write_pending &&
+                 rs->next_request.read_ranges().empty() &&
+                 idle_ns >= kIdleSecondaryStreamPruneNs) {
+        rs->closing_idle = true;
+        --remaining_non_closing;
+        idle_secondary.push_back(rs->stream);
+      }
+    }
+  }
+
+  static bool const kClogEnabled = [] {
+    auto v = google::cloud::internal::GetEnv("GOOGLE_CLOUD_CPP_ENABLE_CLOG");
+    return v.has_value() && !v->empty();
+  }();
+
+  for (auto const& sc : stalled_active) {
+    auto const n =
+        g_active_stall_resumes.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (kClogEnabled) {
+      std::fprintf(
+          stderr,
+          "[gcs-active-stall-resume] total=%lld silent_ms=%lld "
+          "active_ranges=%zu bucket=%s object=%s\n",
+          static_cast<long long>(n), static_cast<long long>(sc.idle_ms),
+          sc.active_ranges, bucket.c_str(), object.c_str());
+    }
+    sc.stream->Cancel();
+  }
+
+  for (auto const& s : idle_secondary) {
+    auto const n =
+        g_idle_secondary_prunes.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (kClogEnabled && (n <= 5 || n % 500 == 0)) {
+      std::fprintf(stderr, "[gcs-idle-secondary-prune] total_pruned=%lld\n",
+                   static_cast<long long>(n));
+    }
+    s->Cancel();
+  }
 }
 
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END

@@ -58,9 +58,20 @@ class Discard : public std::enable_shared_from_this<Discard> {
 
 }  // namespace
 
+AsyncReader::AsyncReader(AsyncReader&& rhs) noexcept = default;
+
+AsyncReader& AsyncReader::operator=(AsyncReader&& rhs) noexcept {
+  AsyncReader tmp(std::move(rhs));
+  std::swap(impl_, tmp.impl_);
+  std::swap(finished_, tmp.finished_);
+  return *this;
+}
+
 // NOLINTNEXTLINE(bugprone-exception-escape)
 AsyncReader::~AsyncReader() {
-  if (!impl_ || finished_) return;
+  if (!impl_ || (finished_ && finished_->load(std::memory_order_acquire))) {
+    return;
+  }
   impl_->Cancel();
   auto discard = std::make_shared<Discard>(std::move(impl_));
   discard->Loop();
@@ -83,15 +94,22 @@ future<StatusOr<std::pair<ReadPayload, AsyncToken>>> AsyncReader::Read(
       return std::make_pair(std::move(p), std::move(token));
     }
   };
-  return impl_->Read().then([this, v = Visitor{std::move(t)}](auto f) mutable {
-    auto response = f.get();
-    if (std::holds_alternative<Status>(response)) finished_ = true;
-    return std::visit(std::move(v), std::move(response));
-  });
+  auto finished = finished_;
+  return impl_->Read().then(
+      [finished = std::move(finished), v = Visitor{std::move(t)}](
+          auto f) mutable {
+        auto response = f.get();
+        if (std::holds_alternative<Status>(response) && finished) {
+          finished->store(true, std::memory_order_release);
+        }
+        return std::visit(std::move(v), std::move(response));
+      });
 }
 
 RpcMetadata AsyncReader::GetRequestMetadata() {
-  if (!finished_) return {};
+  if (!impl_ || !finished_ || !finished_->load(std::memory_order_acquire)) {
+    return {};
+  }
   return impl_->GetRequestMetadata();
 }
 
