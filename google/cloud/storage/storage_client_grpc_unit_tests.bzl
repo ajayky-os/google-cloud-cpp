@@ -34,6 +34,7 @@ storage_client_grpc_unit_tests = [
     "internal/async/bidi_stream_budget_test.cc",
     "internal/async/bidi_stream_pool_test.cc",
     "internal/async/connection_impl_appendable_upload_test.cc",
+    "internal/async/connection_impl_bidi_pool_test.cc",
     "internal/async/connection_impl_insert_test.cc",
     "internal/async/connection_impl_open_test.cc",
     "internal/async/connection_impl_read_hash_test.cc",

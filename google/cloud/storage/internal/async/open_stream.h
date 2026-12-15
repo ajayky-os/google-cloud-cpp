@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 
 namespace google {
 namespace cloud {
@@ -93,6 +94,7 @@ class OpenStream : public std::enable_shared_from_this<OpenStream> {
 struct OpenStreamResult {
   std::shared_ptr<OpenStream> stream;
   google::storage::v2::BidiReadObjectResponse first_response;
+  std::string routing_token;
 };
 
 using OpenStreamFactory = std::function<future<StatusOr<OpenStreamResult>>(
