@@ -105,6 +105,8 @@ add_library(
     internal/async/bidi_read_handle_cache.h
     internal/async/bidi_stream_budget.cc
     internal/async/bidi_stream_budget.h
+    internal/async/bidi_stream_pool.cc
+    internal/async/bidi_stream_pool.h
     internal/async/checksum_helpers.h
     internal/async/connection_fwd.h
     internal/async/connection_impl.cc
@@ -426,6 +428,7 @@ set(storage_client_grpc_unit_tests
     internal/async/bidi_cache_key_test.cc
     internal/async/bidi_read_handle_cache_test.cc
     internal/async/bidi_stream_budget_test.cc
+    internal/async/bidi_stream_pool_test.cc
     internal/async/connection_impl_appendable_upload_test.cc
     internal/async/connection_impl_insert_test.cc
     internal/async/connection_impl_open_test.cc
