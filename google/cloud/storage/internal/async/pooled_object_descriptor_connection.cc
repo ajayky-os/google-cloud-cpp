@@ -50,7 +50,14 @@ class LeaseTrackedReaderConnection : public storage::AsyncReaderConnection {
   }
 
   void Cancel() override {
-    unclean_->store(true, std::memory_order_release);
+    // Do not eagerly mark the lease unclean here. `AsyncReader::~AsyncReader()`
+    // calls `Cancel()` followed by `Discard()` whenever a caller destroys the
+    // reader after reading all requested bytes without issuing the final EOF
+    // `Read()` call. If the underlying `ReadRange` had already finished OK,
+    // `child_->Cancel()` is a no-op and `Discard()` observes `Status{}` (OK),
+    // setting `finished_cleanly_ = true`. If the read was genuinely aborted
+    // mid-stream, `child_->Cancel()` completes it with `CANCELLED` (setting
+    // `unclean_ = true`), or destruction sees `!finished_cleanly_`.
     child_->Cancel();
   }
 

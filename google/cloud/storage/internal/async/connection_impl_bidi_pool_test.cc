@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "google/cloud/mocks/mock_async_streaming_read_write_rpc.h"
+#include "google/cloud/storage/async/object_descriptor.h"
 #include "google/cloud/storage/async/options.h"
 #include "google/cloud/storage/async/retry_policy.h"
 #include "google/cloud/storage/internal/async/connection_impl.h"
@@ -289,6 +290,116 @@ TEST(ConnectionImplBidiPoolTest, AbandonedReaderBeforeEofIsNotPooled) {
     ASSERT_THAT(d2, IsOk());
     EXPECT_THAT(wire_opens.load(), Eq(2));
   }
+}
+
+/// @test Verify destroying an `AsyncReader` right after receiving exact
+/// requested bytes (without an extra EOF `Read()` call, as in Velox) still
+/// returns the clean descriptor to `BidiStreamPool`, whereas destroying it
+/// mid-stream retires the descriptor.
+TEST(ConnectionImplBidiPoolTest,
+     ExactLengthAsyncReaderEarlyExitPoolsWhileMidStreamCancelRetires) {
+  auto run_case = [](std::string chunk_bytes, bool range_end,
+                     int expected_wire_opens, int expected_hops) {
+    std::atomic<int> zero_timer_hops{0};
+    auto mock_cq = MakePoolMockCq(&zero_timer_hops);
+    auto stub = std::make_shared<NiceMock<MockStorageStub>>();
+    std::atomic<int> wire_opens{0};
+
+    EXPECT_CALL(*stub, AsyncBidiReadObject)
+        .WillRepeatedly([&](CompletionQueue const&,
+                            std::shared_ptr<grpc::ClientContext>,
+                            google::cloud::internal::ImmutableOptions const&) {
+          ++wire_opens;
+          auto stream = std::make_unique<NiceMock<MockStream>>();
+          auto pending_read = std::make_shared<std::optional<promise<
+              std::optional<google::storage::v2::BidiReadObjectResponse>>>>();
+
+          EXPECT_CALL(*stream, Start).WillOnce([]() {
+            return make_ready_future(true);
+          });
+          EXPECT_CALL(*stream, Write)
+              .WillRepeatedly(
+                  [pending_read, chunk_bytes, range_end](
+                      google::storage::v2::BidiReadObjectRequest const& req,
+                      grpc::WriteOptions) {
+                    if (req.read_ranges_size() > 0 &&
+                        pending_read->has_value()) {
+                      google::storage::v2::BidiReadObjectResponse resp;
+                      auto* data = resp.add_object_data_ranges();
+                      data->mutable_read_range()->set_read_id(
+                          req.read_ranges(0).read_id());
+                      data->mutable_read_range()->set_read_offset(
+                          req.read_ranges(0).read_offset());
+                      data->mutable_checksummed_data()->set_content(
+                          chunk_bytes);
+                      data->set_range_end(range_end);
+                      auto p = std::move(**pending_read);
+                      pending_read->reset();
+                      p.set_value(std::make_optional(std::move(resp)));
+                    }
+                    return make_ready_future(true);
+                  });
+          EXPECT_CALL(*stream, Read)
+              .WillOnce([]() {
+                return make_ready_future(std::make_optional(
+                    MakeInitialResponse("velox.parquet", 7, "", true, true)));
+              })
+              .WillRepeatedly([pending_read]() {
+                pending_read->emplace();
+                return (*pending_read)->get_future();
+              });
+          EXPECT_CALL(*stream, Cancel).WillRepeatedly([pending_read]() {
+            if (pending_read->has_value()) {
+              auto p = std::move(**pending_read);
+              pending_read->reset();
+              p.set_value(std::nullopt);
+            }
+          });
+          EXPECT_CALL(*stream, Finish).WillRepeatedly([]() {
+            return make_ready_future(Status{});
+          });
+          return stream;
+        });
+
+    storage_experimental::BidiStreamPoolConfig pool_cfg;
+    pool_cfg.max_streams = 4;
+    Options const opts = MakeBaseTestOptions(
+        Options{}
+            .set<storage_experimental::BidiStreamPoolOption>(pool_cfg)
+            .set<storage::DownloadChecksumValidationOption>(
+                storage::ChecksumAlgorithm::kNone));
+    std::shared_ptr<storage::AsyncConnection> conn =
+        MakeAsyncConnection(CompletionQueue(mock_cq), stub, opts);
+
+    {
+      StatusOr<std::shared_ptr<storage::ObjectDescriptorConnection>> d1 =
+          conn->Open({MakeSpec("velox.parquet", 7), opts}).get();
+      ASSERT_THAT(d1, IsOk());
+      storage::ObjectDescriptor desc(std::move(*d1));
+      auto [reader, token] = desc.Read(0, 4);
+      auto r = reader.Read(std::move(token)).get();
+      ASSERT_THAT(r, IsOk());
+      EXPECT_THAT(r->first.size(), Eq(chunk_bytes.size()));
+      // Destroy `reader` and `desc` without calling `Read(r->second)` for EOF.
+      EXPECT_TRUE(r->second.valid());
+    }
+    EXPECT_THAT(wire_opens.load(), Eq(1));
+
+    {
+      StatusOr<std::shared_ptr<storage::ObjectDescriptorConnection>> d2 =
+          conn->Open({MakeSpec("velox.parquet", 7), opts}).get();
+      ASSERT_THAT(d2, IsOk());
+      EXPECT_THAT(wire_opens.load(), Eq(expected_wire_opens));
+      EXPECT_THAT(zero_timer_hops.load(), Eq(expected_hops));
+    }
+  };
+
+  // Exact-length completed range (range_end=true) -> cleanly pooled & reused.
+  run_case("abcd", /*range_end=*/true, /*expected_wire_opens=*/1,
+           /*expected_hops=*/1);
+  // Mid-stream abandoned range (2 of 4 bytes, range_end=false) -> retired.
+  run_case("ab", /*range_end=*/false, /*expected_wire_opens=*/2,
+           /*expected_hops=*/0);
 }
 
 /// @test Verify an idle parked descriptor whose underlying stream is closed by
