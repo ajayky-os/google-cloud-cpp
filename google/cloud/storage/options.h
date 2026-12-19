@@ -273,6 +273,87 @@ struct EnableOTelDebugMetricsOption {
   using Type = bool;
 };
 
+/**
+ * Configuration for experimental `BidiReadObject` warm stream pooling behind
+ * `storage::AsyncClient::Open()`.
+ *
+ * Disabled by default (`max_streams == 0`). When enabled, clean, idle
+ * `ObjectDescriptor` streams are parked in an exclusive-checkout pool so
+ * subsequent opens for the same object reuse a warm stream without an extra
+ * `Open()` RPC. Pooled descriptors disable
+ * `EnableMultiStreamOptimizationOption` so each pooled descriptor accounts for
+ * a single HTTP/2 stream against `max_streams`.
+ *
+ * @ingroup storage-options
+ */
+struct BidiStreamPoolConfig {
+  /// Maximum number of pooled and leased descriptors tracked by the connection.
+  /// Setting this to 0 disables stream pooling.
+  std::size_t max_streams = 0;
+
+  /// Maximum number of idle descriptors parked for the same cache key.
+  std::size_t max_per_object = 4;
+
+  /// Maximum duration a parked descriptor may remain idle before reaping.
+  std::chrono::milliseconds idle_ttl{std::chrono::seconds(60)};
+
+  /// Hard non-sliding maximum lifetime of a pooled descriptor since open time.
+  std::chrono::milliseconds max_stream_age{std::chrono::seconds(60)};
+
+  /// Interval between background idle-reaper sweeps while the pool is
+  /// non-empty. Setting this to 0 disables background timer sweeps.
+  std::chrono::milliseconds reaper_interval{std::chrono::seconds(15)};
+
+  /// If true, unversioned (`generation == 0`) opens may participate in stream
+  /// pooling; stale reads from out-of-process writes are bounded by
+  /// `max_stream_age`.
+  bool allow_unversioned = false;
+};
+
+/**
+ * Enable and configure experimental `BidiReadObject` warm stream pooling.
+ *
+ * @ingroup storage-options
+ */
+struct BidiStreamPoolOption {
+  using Type = BidiStreamPoolConfig;
+};
+
+/**
+ * Configuration for experimental `BidiReadHandle` and object metadata caching
+ * (zero open gRPC streams) behind `storage::AsyncClient::Open()`.
+ *
+ * Disabled by default (`max_entries == 0`). Self-activates only when GCS
+ * returns a non-empty `BidiReadHandle` and finalized object metadata.
+ *
+ * @ingroup storage-options
+ */
+struct BidiReadHandleCacheConfig {
+  /// Maximum number of cached read handles. Setting this to 0 disables handle
+  /// caching.
+  std::size_t max_entries = 0;
+
+  /// Maximum estimated memory footprint in bytes across all cached handles and
+  /// metadata.
+  std::size_t max_bytes = 8 * 1024 * 1024;
+
+  /// Hard non-sliding lifetime for each cached read handle.
+  std::chrono::milliseconds ttl{std::chrono::minutes(5)};
+
+  /// If true, unversioned (`generation == 0`) opens may participate in handle
+  /// caching; stale reads from out-of-process writes are bounded by `ttl`.
+  bool allow_unversioned = false;
+};
+
+/**
+ * Enable and configure experimental `BidiReadHandle` caching.
+ *
+ * @ingroup storage-options
+ */
+struct BidiReadHandleCacheOption {
+  using Type = BidiReadHandleCacheConfig;
+};
+
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
 }  // namespace storage_experimental
 

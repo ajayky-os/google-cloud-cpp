@@ -18,8 +18,12 @@
 #include "google/cloud/storage/async/connection.h"
 #include "google/cloud/storage/async/object_descriptor_connection.h"
 #include "google/cloud/storage/async/reader_connection.h"
+#include "google/cloud/storage/async/resume_policy.h"
 #include "google/cloud/storage/async/rewriter_connection.h"
 #include "google/cloud/storage/idempotency_policy.h"
+#include "google/cloud/storage/internal/async/bidi_read_handle_cache.h"
+#include "google/cloud/storage/internal/async/bidi_stream_pool.h"
+#include "google/cloud/storage/internal/async/open_stream.h"
 #include "google/cloud/storage/internal/async/reader_connection_factory.h"
 #include "google/cloud/storage/internal/hash_function.h"
 #include "google/cloud/storage/options.h"
@@ -34,6 +38,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -52,7 +57,7 @@ class AsyncConnectionImpl
                                std::shared_ptr<GrpcChannelRefresh> refresh,
                                std::shared_ptr<StorageStub> stub,
                                Options options);
-  ~AsyncConnectionImpl() override = default;
+  ~AsyncConnectionImpl() override;
 
   Options options() const override { return options_; }
 
@@ -144,11 +149,30 @@ class AsyncConnectionImpl
   future<StatusOr<std::unique_ptr<storage::AsyncWriterConnection>>>
   AppendableObjectUploadImpl(AppendableUploadParams p);
 
+  static std::shared_ptr<storage::ObjectDescriptorConnection>
+  BuildObjectDescriptor(std::shared_ptr<GrpcChannelRefresh> refresh,
+                        std::unique_ptr<storage::ResumePolicy> resume_policy,
+                        OpenStreamFactory factory,
+                        OpenStreamFactory clean_resume_factory,
+                        google::storage::v2::BidiReadObjectSpec read_spec,
+                        OpenStreamResult result, Options options);
+
+  std::unique_ptr<storage::AsyncWriterConnection> MaybeWrapWriterInvalidation(
+      std::unique_ptr<storage::AsyncWriterConnection> writer,
+      std::string bucket, std::string object);
+
+  void InvalidateBidiCaches(std::string_view bucket,
+                            std::string_view object) const;
+
   CompletionQueue cq_;
   std::shared_ptr<GrpcChannelRefresh> refresh_;
   std::shared_ptr<StorageStub> stub_;
   Options options_;
   google::cloud::internal::InvocationIdGenerator invocation_id_generator_;
+  std::shared_ptr<BidiReadHandleCache> bidi_handle_cache_;
+  std::shared_ptr<BidiStreamPool> bidi_stream_pool_;
+  bool bidi_handle_allow_unversioned_ = false;
+  bool bidi_pool_allow_unversioned_ = false;
 };
 
 /// Create a connection and the default stub.
