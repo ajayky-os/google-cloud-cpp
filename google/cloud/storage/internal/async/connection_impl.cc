@@ -280,7 +280,11 @@ AsyncConnectionImpl::AsyncConnectionImpl(
     : cq_(std::move(cq)),
       refresh_(std::move(refresh)),
       stub_(std::move(stub)),
-      options_(std::move(options)) {}
+      options_(std::move(options)),
+      bidi_stream_budget_(BidiStreamBudget::Create(
+          options_.has<storage_experimental::BidiStreamBudgetOption>()
+              ? options_.get<storage_experimental::BidiStreamBudgetOption>()
+              : std::size_t{64})) {}
 
 future<StatusOr<google::storage::v2::Bucket>> AsyncConnectionImpl::GetBucket(
     GetBucketParams p) {
@@ -397,34 +401,36 @@ AsyncConnectionImpl::Open(OpenParams p) {
   factories.make_clean_resume_stream = std::move(clean_resume_factory);
   factories.make_subsequent_stream = std::move(subsequent_factory);
   using ReturnType = std::shared_ptr<storage::ObjectDescriptorConnection>;
-  return pending.then([cq = cq_, rp = std::move(resume_policy),
-                       factories = std::move(factories),
-                       rs = std::move(p.read_spec),
-                       options = std::move(p.options), refresh = refresh_](
-                          auto f) mutable -> StatusOr<ReturnType> {
-    auto result = f.get();
-    if (!result) return std::move(result).status();
+  return pending.then(
+      [cq = cq_, rp = std::move(resume_policy),
+       factories = std::move(factories), rs = std::move(p.read_spec),
+       options = std::move(p.options), refresh = refresh_,
+       budget = bidi_stream_budget_](auto f) mutable -> StatusOr<ReturnType> {
+        auto result = f.get();
+        if (!result) return std::move(result).status();
 
-    // The descriptor remains open if at least one gRPC channel is in a
-    // functional state. We consider READY, IDLE, and CONNECTING to be
-    // functional. TRANSIENT_FAILURE and SHUTDOWN are not included because
-    // they indicate a definitive loss of connectivity or terminal closure.
-    auto transport_ok = [refresh] {
-      if (!refresh) return true;
-      auto const& channels = refresh->channels();
-      return std::any_of(
-          channels.begin(), channels.end(), [](auto const& channel) {
-            auto state = channel->GetState(false);
-            return state == GRPC_CHANNEL_READY || state == GRPC_CHANNEL_IDLE ||
-                   state == GRPC_CHANNEL_CONNECTING;
-          });
-    };
-    auto impl = std::make_shared<ObjectDescriptorImpl>(
-        std::move(cq), std::move(rp), std::move(factories), std::move(rs),
-        std::move(result->stream), std::move(options), std::move(transport_ok));
-    impl->Start(std::move(result->first_response));
-    return ReturnType(impl);
-  });
+        // The descriptor remains open if at least one gRPC channel is in a
+        // functional state. We consider READY, IDLE, and CONNECTING to be
+        // functional. TRANSIENT_FAILURE and SHUTDOWN are not included because
+        // they indicate a definitive loss of connectivity or terminal closure.
+        auto transport_ok = [refresh] {
+          if (!refresh) return true;
+          auto const& channels = refresh->channels();
+          return std::any_of(channels.begin(), channels.end(),
+                             [](auto const& channel) {
+                               auto state = channel->GetState(false);
+                               return state == GRPC_CHANNEL_READY ||
+                                      state == GRPC_CHANNEL_IDLE ||
+                                      state == GRPC_CHANNEL_CONNECTING;
+                             });
+        };
+        auto impl = std::make_shared<ObjectDescriptorImpl>(
+            std::move(cq), std::move(rp), std::move(factories), std::move(rs),
+            std::move(result->stream), std::move(options),
+            std::move(transport_ok), std::move(budget));
+        impl->Start(std::move(result->first_response));
+        return ReturnType(impl);
+      });
 }
 
 future<StatusOr<std::unique_ptr<storage::AsyncReaderConnection>>>
@@ -579,7 +585,7 @@ AsyncConnectionImpl::AppendableObjectUploadImpl(AppendableUploadParams p) {
   return pending.then(
       [current, request = std::move(p.request), hash = std::move(hash_function),
        fa = std::move(factory)](auto f) mutable
-      -> StatusOr<std::unique_ptr<storage::AsyncWriterConnection>> {
+          -> StatusOr<std::unique_ptr<storage::AsyncWriterConnection>> {
         auto rpc = f.get();
         if (!rpc) return std::move(rpc).status();
         std::unique_ptr<AsyncWriterConnectionImpl> impl;
@@ -634,7 +640,7 @@ AsyncConnectionImpl::StartBufferedUpload(UploadParams p) {
   return StartUnbufferedUpload(std::move(p))
       .then([current = std::move(current),
              async_write_object = std::move(async_write_object)](auto f) mutable
-            -> StatusOr<std::unique_ptr<storage::AsyncWriterConnection>> {
+                -> StatusOr<std::unique_ptr<storage::AsyncWriterConnection>> {
         auto w = f.get();
         if (!w) return std::move(w).status();
         auto factory = [upload_id = (*w)->UploadId(),
@@ -668,14 +674,15 @@ AsyncConnectionImpl::ResumeBufferedUpload(ResumeUploadParams p) {
   };
 
   auto f = make_unbuffered();
-  return f.then([current = std::move(current),
-                 make_unbuffered = std::move(make_unbuffered)](auto f) mutable
-                -> StatusOr<std::unique_ptr<storage::AsyncWriterConnection>> {
-    auto w = f.get();
-    if (!w) return std::move(w).status();
-    return MakeWriterConnectionBuffered(std::move(make_unbuffered),
-                                        *std::move(w), *current);
-  });
+  return f.then(
+      [current = std::move(current),
+       make_unbuffered = std::move(make_unbuffered)](auto f) mutable
+          -> StatusOr<std::unique_ptr<storage::AsyncWriterConnection>> {
+        auto w = f.get();
+        if (!w) return std::move(w).status();
+        return MakeWriterConnectionBuffered(std::move(make_unbuffered),
+                                            *std::move(w), *current);
+      });
 }
 
 future<StatusOr<google::storage::v2::Object>>
