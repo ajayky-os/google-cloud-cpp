@@ -50,6 +50,7 @@ GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_BEGIN
 enum class StreamLifecycle {
   kOpening,
   kActive,
+  kIdle,
   kClosing,
 };
 
@@ -71,6 +72,8 @@ struct ReadStream : public storage_internal::StreamBase {
   // Guarded by `mu_`.
   std::vector<google::storage::v2::ReadRange> opening_initial_ranges;
   StreamLifecycle lifecycle = StreamLifecycle::kActive;
+  std::chrono::steady_clock::time_point idle_since{};
+  std::uint64_t idle_epoch = 0;
   BidiStreamBudgetLease budget_lease;
   bool write_pending = false;
   bool read_pending = false;
@@ -229,6 +232,18 @@ class ObjectDescriptorImpl
   std::size_t NonClosingStreamCountLocked(
       std::unique_lock<std::mutex> const&) const;
   bool CanScaleOutLocked(std::unique_lock<std::mutex> const&) const;
+  std::chrono::milliseconds IdleSecondaryTimeout() const;
+  std::chrono::milliseconds IdleSweepInterval() const;
+  // Marks @p it idle when drained and returns a `(epoch, interval)` pair to
+  // arm the coalesced sweep timer after releasing `mu_` (interval == 0 means
+  // do not arm).
+  std::pair<std::uint64_t, std::chrono::milliseconds> MaybeMarkStreamIdleLocked(
+      StreamIterator it, std::unique_lock<std::mutex> const&);
+  // Must be invoked without holding `mu_`.
+  void ArmIdleSweepTimer(std::uint64_t epoch,
+                         std::chrono::milliseconds interval);
+  void OnIdleSweepTimer(std::uint64_t epoch,
+                        StatusOr<std::chrono::system_clock::time_point> result);
   // Launches a secondary stream open piggybacking @p initial_range (if set).
   // Releases @p lk.
   void LaunchSubsequentStream(
@@ -361,6 +376,12 @@ class ObjectDescriptorImpl
   // Exponential backoff guarding secondary stream opens after open failures.
   std::chrono::seconds scale_out_backoff_{0};
   std::chrono::steady_clock::time_point next_scale_out_allowed_{};
+  // Minimum non-closing streams retained during idle pruning (1 for secondary
+  // pruning; parameterized as a seam for b/589780700 primary hibernation).
+  std::size_t min_streams_ = 1;
+  bool idle_sweep_armed_ = false;
+  std::uint64_t idle_sweep_epoch_ = 0;
+  future<void> idle_sweep_timer_;
   bool cancelled_ = false;
   bool has_initial_read_ranges_ = false;
   std::function<bool()> transport_ok_;

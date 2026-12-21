@@ -11323,6 +11323,245 @@ TEST(ObjectDescriptorImpl, CancelPiggybackedRangeWhileOpeningClosesSecondary) {
   EXPECT_EQ(budget->in_use(), std::size_t{0});
 }
 
+TEST(ObjectDescriptorImpl,
+     IdleSecondaryStreamPrunedAfterTimeoutReleasesBudget) {
+  AsyncSequencer<bool> sequencer;
+  FakeTimers timers;
+  std::shared_ptr<BidiStreamBudget> budget = BidiStreamBudget::Create(4);
+
+  auto stream1 = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream1, Read).WillOnce([&sequencer] {
+    return sequencer.PushBack("Read[1]").then(
+        [](future<bool>) { return std::optional<Response>{}; });
+  });
+  EXPECT_CALL(*stream1, Write)
+      .Times(2)
+      .WillRepeatedly([](Request const&, grpc::WriteOptions) {
+        return make_ready_future(true);
+      });
+  EXPECT_CALL(*stream1, Finish).WillOnce(Return(make_ready_future(Status{})));
+  EXPECT_CALL(*stream1, Cancel).Times(AtMost(1));
+
+  bool stream2_cancelled = false;
+  promise<std::optional<Response>> stream2_read_promise;
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const& req) {
+    std::int64_t const piggybacked_id = req.read_ranges(0).read_id();
+    auto stream2 = std::make_unique<MockStream>();
+    EXPECT_CALL(*stream2, Read).WillOnce([&]() {
+      return stream2_read_promise.get_future();
+    });
+    EXPECT_CALL(*stream2, Cancel).WillOnce([&]() {
+      stream2_cancelled = true;
+      stream2_read_promise.set_value(std::nullopt);
+    });
+    EXPECT_CALL(*stream2, Finish)
+        .WillOnce(Return(make_ready_future(
+            Status(StatusCode::kCancelled, "idle secondary pruned"))));
+
+    Response first_resp;
+    auto* range_data = first_resp.add_object_data_ranges();
+    range_data->mutable_read_range()->set_read_id(piggybacked_id);
+    range_data->mutable_read_range()->set_read_offset(200);
+    range_data->mutable_read_range()->set_read_length(4);
+    range_data->mutable_checksummed_data()->set_content("data");
+    range_data->set_range_end(true);
+    return make_ready_future(make_status_or(OpenStreamResult{
+        std::make_shared<OpenStream>(std::move(stream2)), first_resp}));
+  });
+
+  Options options =
+      Options{}
+          .set<storage::EnableMultiStreamOptimizationOption>(true)
+          .set<storage_experimental::MaxStreamsPerDescriptorOption>(4)
+          .set<storage_experimental::IdleSecondaryStreamTimeoutOption>(
+              std::chrono::milliseconds(5))
+          .set<MultiStreamScaleOutRangeThresholdOption>(2)
+          .set<MultiStreamScaleOutBytesThresholdOption>(16 * 1024 * 1024L);
+  OpenStreamFactories factories;
+  factories.make_stream = factory.AsStdFunction();
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      timers.MakeQueue(), NoResume(), std::move(factories),
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream1)), options,
+      std::function<bool()>{}, budget);
+  tested->Start(Response{});
+
+  auto r1 = tested->Read({0, 100});
+  auto r2 = tested->Read({100, 100});
+  auto r3 = tested->Read({200, 100});
+  EXPECT_EQ(tested->StreamSize(), std::size_t{2});
+  EXPECT_EQ(budget->in_use(), std::size_t{2});
+  EXPECT_EQ(timers.pending(), std::size_t{1});
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  timers.ExpireAll();
+
+  EXPECT_TRUE(stream2_cancelled);
+  EXPECT_EQ(tested->StreamSize(), std::size_t{1});
+  EXPECT_EQ(budget->in_use(), std::size_t{1});
+  EXPECT_TRUE(tested->IsOpen());
+
+  tested->Cancel();
+  sequencer.PopFrontWithName().first.set_value(false);
+  tested.reset();
+  EXPECT_EQ(budget->in_use(), std::size_t{0});
+}
+
+TEST(ObjectDescriptorImpl, IdleSecondaryStreamReusedBeforeSweepStaysOpen) {
+  AsyncSequencer<bool> sequencer;
+  FakeTimers timers;
+  std::shared_ptr<BidiStreamBudget> budget = BidiStreamBudget::Create(4);
+
+  auto stream1 = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream1, Read).WillOnce([&sequencer] {
+    return sequencer.PushBack("Read[1]").then(
+        [](future<bool>) { return std::optional<Response>{}; });
+  });
+  EXPECT_CALL(*stream1, Write)
+      .Times(2)
+      .WillRepeatedly([](Request const&, grpc::WriteOptions) {
+        return make_ready_future(true);
+      });
+  EXPECT_CALL(*stream1, Finish).WillOnce(Return(make_ready_future(Status{})));
+  EXPECT_CALL(*stream1, Cancel).Times(AtMost(1));
+
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const& req) {
+    std::int64_t const piggybacked_id = req.read_ranges(0).read_id();
+    auto stream2 = std::make_unique<MockStream>();
+    EXPECT_CALL(*stream2, Write)
+        .WillOnce([](Request const&, grpc::WriteOptions) {
+          return make_ready_future(true);
+        });
+    EXPECT_CALL(*stream2, Read).WillOnce([&sequencer] {
+      return sequencer.PushBack("Read[2]").then(
+          [](future<bool>) { return std::optional<Response>{}; });
+    });
+    EXPECT_CALL(*stream2, Finish).WillOnce(Return(make_ready_future(Status{})));
+    EXPECT_CALL(*stream2, Cancel).Times(AtMost(1));
+
+    Response first_resp;
+    auto* range_data = first_resp.add_object_data_ranges();
+    range_data->mutable_read_range()->set_read_id(piggybacked_id);
+    range_data->mutable_read_range()->set_read_offset(200);
+    range_data->mutable_read_range()->set_read_length(4);
+    range_data->mutable_checksummed_data()->set_content("data");
+    range_data->set_range_end(true);
+    return make_ready_future(make_status_or(OpenStreamResult{
+        std::make_shared<OpenStream>(std::move(stream2)), first_resp}));
+  });
+
+  Options options =
+      Options{}
+          .set<storage::EnableMultiStreamOptimizationOption>(true)
+          .set<storage_experimental::MaxStreamsPerDescriptorOption>(4)
+          .set<storage_experimental::IdleSecondaryStreamTimeoutOption>(
+              std::chrono::milliseconds(5))
+          .set<MultiStreamScaleOutRangeThresholdOption>(2)
+          .set<MultiStreamScaleOutBytesThresholdOption>(16 * 1024 * 1024L);
+  OpenStreamFactories factories;
+  factories.make_stream = factory.AsStdFunction();
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      timers.MakeQueue(), NoResume(), std::move(factories),
+      google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream1)), options,
+      std::function<bool()>{}, budget);
+  tested->Start(Response{});
+
+  auto r1 = tested->Read({0, 100});
+  auto r2 = tested->Read({100, 100});
+  auto r3 = tested->Read({200, 100});
+  EXPECT_EQ(timers.pending(), std::size_t{1});
+
+  auto r4 = tested->Read({300, 100});
+  std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  timers.ExpireAll();
+
+  EXPECT_EQ(tested->StreamSize(), std::size_t{2});
+  EXPECT_EQ(budget->in_use(), std::size_t{2});
+
+  tested->Cancel();
+  sequencer.PopFrontWithName().first.set_value(false);
+  sequencer.PopFrontWithName().first.set_value(false);
+  tested.reset();
+  EXPECT_EQ(budget->in_use(), std::size_t{0});
+}
+
+TEST(ObjectDescriptorImpl,
+     ServerClosedIdleSecondaryDoesNotResumeAndReleasesBudget) {
+  AsyncSequencer<bool> sequencer;
+  FakeTimers timers;
+  std::shared_ptr<BidiStreamBudget> budget = BidiStreamBudget::Create(4);
+
+  auto stream1 = std::make_unique<MockStream>();
+  EXPECT_CALL(*stream1, Read).WillOnce([&sequencer] {
+    return sequencer.PushBack("Read[1]").then(
+        [](future<bool>) { return std::optional<Response>{}; });
+  });
+  EXPECT_CALL(*stream1, Write)
+      .Times(2)
+      .WillRepeatedly([](Request const&, grpc::WriteOptions) {
+        return make_ready_future(true);
+      });
+  EXPECT_CALL(*stream1, Finish).WillOnce(Return(make_ready_future(Status{})));
+  EXPECT_CALL(*stream1, Cancel).Times(AtMost(1));
+
+  promise<std::optional<Response>> stream2_read_promise;
+  MockFactory factory;
+  EXPECT_CALL(factory, Call).WillOnce([&](Request const& req) {
+    std::int64_t const piggybacked_id = req.read_ranges(0).read_id();
+    auto stream2 = std::make_unique<MockStream>();
+    EXPECT_CALL(*stream2, Read).WillOnce([&]() {
+      return stream2_read_promise.get_future();
+    });
+    EXPECT_CALL(*stream2, Finish).WillOnce(Return(make_ready_future(Status{})));
+    EXPECT_CALL(*stream2, Cancel).Times(AtMost(1));
+
+    Response first_resp;
+    auto* range_data = first_resp.add_object_data_ranges();
+    range_data->mutable_read_range()->set_read_id(piggybacked_id);
+    range_data->mutable_read_range()->set_read_offset(200);
+    range_data->mutable_read_range()->set_read_length(4);
+    range_data->mutable_checksummed_data()->set_content("data");
+    range_data->set_range_end(true);
+    return make_ready_future(make_status_or(OpenStreamResult{
+        std::make_shared<OpenStream>(std::move(stream2)), first_resp}));
+  });
+
+  Options options =
+      Options{}
+          .set<storage::EnableMultiStreamOptimizationOption>(true)
+          .set<storage_experimental::MaxStreamsPerDescriptorOption>(4)
+          .set<storage_experimental::IdleSecondaryStreamTimeoutOption>(
+              std::chrono::seconds(60))
+          .set<MultiStreamScaleOutRangeThresholdOption>(2)
+          .set<MultiStreamScaleOutBytesThresholdOption>(16 * 1024 * 1024L);
+  OpenStreamFactories factories;
+  factories.make_stream = factory.AsStdFunction();
+  auto tested = std::make_shared<ObjectDescriptorImpl>(
+      timers.MakeQueue(), storage::LimitedErrorCountResumePolicy(3)(),
+      std::move(factories), google::storage::v2::BidiReadObjectSpec{},
+      std::make_shared<OpenStream>(std::move(stream1)), options,
+      std::function<bool()>{}, budget);
+  tested->Start(Response{});
+
+  auto r1 = tested->Read({0, 100});
+  auto r2 = tested->Read({100, 100});
+  auto r3 = tested->Read({200, 100});
+  EXPECT_EQ(tested->StreamSize(), std::size_t{2});
+  EXPECT_EQ(budget->in_use(), std::size_t{2});
+
+  stream2_read_promise.set_value(std::nullopt);
+  EXPECT_EQ(tested->StreamSize(), std::size_t{1});
+  EXPECT_EQ(budget->in_use(), std::size_t{1});
+
+  tested->Cancel();
+  sequencer.PopFrontWithName().first.set_value(false);
+  tested.reset();
+  EXPECT_EQ(budget->in_use(), std::size_t{0});
+}
+
 }  // namespace
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
 }  // namespace storage_internal
