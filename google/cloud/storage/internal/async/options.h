@@ -17,6 +17,7 @@
 
 #include "google/cloud/options.h"
 #include "google/cloud/version.h"
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -48,6 +49,19 @@ struct PreWarmBufferLimitOption {
   static char const* name() {
     return "google::cloud::storage::PreWarmBufferLimitOption";
   }
+};
+
+/// Internal option setting the active-range threshold per stream that triggers
+/// bounded multi-stream scale-out. Matches the Cloud Storage backend per-stream
+/// concurrency limit (default 4).
+struct MultiStreamScaleOutRangeThresholdOption {
+  using Type = std::size_t;
+};
+
+/// Internal option setting the unread-byte backlog threshold per stream that
+/// triggers bounded multi-stream scale-out (default 16 MiB).
+struct MultiStreamScaleOutBytesThresholdOption {
+  using Type = std::int64_t;
 };
 
 GOOGLE_CLOUD_CPP_INLINE_NAMESPACE_END
