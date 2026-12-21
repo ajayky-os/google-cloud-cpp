@@ -302,9 +302,14 @@ void ObjectDescriptorImpl::Cancel() {
   std::unique_lock<std::mutex> lk(mu_);
   if (cancelled_) return;
   cancelled_ = true;
+  std::vector<std::shared_ptr<OpenStream>> streams_to_cancel;
   std::vector<std::shared_ptr<ReadRange>> active_ranges;
   if (stream_manager_) {
-    stream_manager_->CancelAll();
+    stream_manager_->ForEachStream([&](StreamIterator it) {
+      if (it->stream && it->stream->stream) {
+        streams_to_cancel.push_back(it->stream->stream);
+      }
+    });
     auto opening_ranges = stream_manager_->RemoveStreamsAndExtractRangesIf(
         [](StreamManager::Stream const& s) {
           return s.stream && s.stream->opening;
@@ -320,9 +325,12 @@ void ObjectDescriptorImpl::Cancel() {
   future<void> idle_sweep_timer = std::move(idle_sweep_timer_);
   idle_sweep_armed_ = false;
   ++idle_sweep_epoch_;
-  // Cancelling a future or notifying ranges may run continuations inline, and
-  // the continuations may acquire `mu_`.
+  // Cancelling a stream, future, or notifying ranges may run continuations
+  // inline, and the continuations may acquire `mu_`.
   lk.unlock();
+  for (std::shared_ptr<OpenStream> const& stream : streams_to_cancel) {
+    stream->Cancel();
+  }
   if (idle_sweep_timer.valid()) idle_sweep_timer.cancel();
   for (auto& [id, open] : pending_opens) {
     if (open.valid()) open.cancel();
@@ -1141,6 +1149,13 @@ void ObjectDescriptorImpl::OnWrite(
   }
   if (!ok) return DoFinish(std::move(lk), read_stream, stream);
   it->stream->write_pending = false;
+  if (it->stream->next_request.read_ranges().empty()) {
+    auto const [sweep_epoch, sweep_interval] =
+        MaybeMarkStreamIdleLocked(it, lk);
+    lk.unlock();
+    if (sweep_epoch != 0) ArmIdleSweepTimer(sweep_epoch, sweep_interval);
+    return;
+  }
   Flush(std::move(lk), read_stream);
 }
 
