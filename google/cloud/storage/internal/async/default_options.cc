@@ -19,8 +19,12 @@
 #include "google/cloud/storage/async/resume_policy.h"
 #include "google/cloud/storage/async/retry_policy.h"
 #include "google/cloud/storage/async/writer_connection.h"
+#include "google/cloud/storage/internal/async/options.h"
 #include "google/cloud/storage/internal/grpc/default_options.h"
 #include "google/cloud/storage/options.h"
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 
 namespace google {
@@ -62,6 +66,11 @@ auto Adjust(Options opts) {
 }
 
 auto constexpr kDefaultMaxRetryPeriod = std::chrono::minutes(15);
+std::size_t constexpr kDefaultMaxStreamsPerDescriptor = 4;
+std::size_t constexpr kDefaultBidiStreamBudget = 64;
+auto constexpr kDefaultIdleSecondaryStreamTimeout = std::chrono::seconds(15);
+std::size_t constexpr kDefaultScaleOutRangeThreshold = 4;
+std::int64_t constexpr kDefaultScaleOutBytesThreshold = 16 * 1024 * 1024L;
 
 }  // namespace
 
@@ -79,6 +88,16 @@ Options DefaultOptionsAsync(Options opts) {
           .set<storage::EnableCrc32cValidationOption>(true)
           .set<storage::MaximumRangeSizeOption>(128 * 1024 * 1024L)
           .set<storage::EnableMultiStreamOptimizationOption>(true)
+          .set<storage_experimental::MaxStreamsPerDescriptorOption>(
+              kDefaultMaxStreamsPerDescriptor)
+          .set<storage_experimental::BidiStreamBudgetOption>(
+              kDefaultBidiStreamBudget)
+          .set<storage_experimental::IdleSecondaryStreamTimeoutOption>(
+              kDefaultIdleSecondaryStreamTimeout)
+          .set<MultiStreamScaleOutRangeThresholdOption>(
+              kDefaultScaleOutRangeThreshold)
+          .set<MultiStreamScaleOutBytesThresholdOption>(
+              kDefaultScaleOutBytesThreshold)
           .set<storage_experimental::OTelSpanEnrichmentOption>(true));
   return Adjust(DefaultOptionsGrpc(std::move(opts)));
 }
