@@ -151,7 +151,9 @@ bool MatchReadRangeErrors(
 bool IsIdleEstablishedStream(
     MultiStreamManager<ReadStream, ReadRange>::Stream const& s) {
   ReadStream const* rs = s.stream.get();
-  return rs != nullptr && rs->lifecycle == StreamLifecycle::kActive &&
+  return rs != nullptr &&
+         (rs->lifecycle == StreamLifecycle::kActive ||
+          rs->lifecycle == StreamLifecycle::kIdle) &&
          s.active_ranges.empty() && !rs->write_pending && !rs->resuming &&
          !rs->opening;
 }
@@ -167,6 +169,8 @@ std::size_t constexpr kDefaultScaleOutRangeThreshold = 4;
 std::int64_t constexpr kDefaultScaleOutBytesThreshold = 16 * 1024 * 1024L;
 std::chrono::seconds constexpr kInitialScaleOutBackoff{1};
 std::chrono::seconds constexpr kMaxScaleOutBackoff{60};
+std::chrono::milliseconds constexpr kDefaultIdleSecondaryTimeout{15000};
+std::chrono::milliseconds constexpr kMaxIdleSweepTick{1000};
 
 }  // namespace
 
@@ -298,9 +302,14 @@ void ObjectDescriptorImpl::Cancel() {
   std::unique_lock<std::mutex> lk(mu_);
   if (cancelled_) return;
   cancelled_ = true;
+  std::vector<std::shared_ptr<OpenStream>> streams_to_cancel;
   std::vector<std::shared_ptr<ReadRange>> active_ranges;
   if (stream_manager_) {
-    stream_manager_->CancelAll();
+    stream_manager_->ForEachStream([&](StreamIterator it) {
+      if (it->stream && it->stream->stream) {
+        streams_to_cancel.push_back(it->stream->stream);
+      }
+    });
     auto opening_ranges = stream_manager_->RemoveStreamsAndExtractRangesIf(
         [](StreamManager::Stream const& s) {
           return s.stream && s.stream->opening;
@@ -313,9 +322,16 @@ void ObjectDescriptorImpl::Cancel() {
   }
   std::unordered_map<std::int64_t, future<void>> pending_opens;
   pending_opens.swap(pending_opens_);
-  // Cancelling a future or notifying ranges may run continuations inline, and
-  // the continuations may acquire `mu_`.
+  future<void> idle_sweep_timer = std::move(idle_sweep_timer_);
+  idle_sweep_armed_ = false;
+  ++idle_sweep_epoch_;
+  // Cancelling a stream, future, or notifying ranges may run continuations
+  // inline, and the continuations may acquire `mu_`.
   lk.unlock();
+  for (std::shared_ptr<OpenStream> const& stream : streams_to_cancel) {
+    stream->Cancel();
+  }
+  if (idle_sweep_timer.valid()) idle_sweep_timer.cancel();
   for (auto& [id, open] : pending_opens) {
     if (open.valid()) open.cancel();
   }
@@ -467,6 +483,138 @@ bool ObjectDescriptorImpl::CanScaleOutLocked(
     return false;
   }
   return true;
+}
+
+std::chrono::milliseconds ObjectDescriptorImpl::IdleSecondaryTimeout() const {
+  if (!options_.has<storage_experimental::IdleSecondaryStreamTimeoutOption>()) {
+    return kDefaultIdleSecondaryTimeout;
+  }
+  std::chrono::milliseconds const configured =
+      options_.get<storage_experimental::IdleSecondaryStreamTimeoutOption>();
+  return configured > std::chrono::milliseconds{0}
+             ? configured
+             : std::chrono::milliseconds{0};
+}
+
+std::chrono::milliseconds ObjectDescriptorImpl::IdleSweepInterval() const {
+  std::chrono::milliseconds const timeout = IdleSecondaryTimeout();
+  if (timeout > std::chrono::milliseconds{0}) {
+    return (std::min)(timeout, kMaxIdleSweepTick);
+  }
+  if (budget_) return kMaxIdleSweepTick;
+  return std::chrono::milliseconds{0};
+}
+
+std::pair<std::uint64_t, std::chrono::milliseconds>
+ObjectDescriptorImpl::MaybeMarkStreamIdleLocked(
+    StreamIterator it, std::unique_lock<std::mutex> const& lk) {
+  if (cancelled_ || it == stream_manager_->End() || !it->stream) {
+    return {0, std::chrono::milliseconds{0}};
+  }
+  ReadStream& rs = *it->stream;
+  if (rs.lifecycle != StreamLifecycle::kActive || rs.opening || rs.resuming ||
+      rs.write_pending || !it->active_ranges.empty() ||
+      !rs.next_request.read_ranges().empty()) {
+    return {0, std::chrono::milliseconds{0}};
+  }
+  rs.lifecycle = StreamLifecycle::kIdle;
+  rs.idle_since = std::chrono::steady_clock::now();
+  ++rs.idle_epoch;
+
+  if (idle_sweep_armed_ || NonClosingStreamCountLocked(lk) <= min_streams_) {
+    return {0, std::chrono::milliseconds{0}};
+  }
+  std::chrono::milliseconds const interval = IdleSweepInterval();
+  if (interval <= std::chrono::milliseconds{0}) {
+    return {0, std::chrono::milliseconds{0}};
+  }
+  idle_sweep_armed_ = true;
+  std::uint64_t const epoch = ++idle_sweep_epoch_;
+  return {epoch, interval};
+}
+
+void ObjectDescriptorImpl::ArmIdleSweepTimer(
+    std::uint64_t epoch, std::chrono::milliseconds interval) {
+  if (interval <= std::chrono::milliseconds{0}) return;
+  future<void> timer = cq_.MakeRelativeTimer(interval).then(
+      [w = WeakFromThis(),
+       epoch](future<StatusOr<std::chrono::system_clock::time_point>> f) {
+        std::shared_ptr<ObjectDescriptorImpl> self = w.lock();
+        if (!self) return;
+        self->OnIdleSweepTimer(epoch, f.get());
+      });
+  std::unique_lock<std::mutex> lk(mu_);
+  if (cancelled_ || epoch != idle_sweep_epoch_) {
+    lk.unlock();
+    if (timer.valid()) timer.cancel();
+    return;
+  }
+  idle_sweep_timer_ = std::move(timer);
+}
+
+void ObjectDescriptorImpl::OnIdleSweepTimer(
+    std::uint64_t epoch,
+    StatusOr<std::chrono::system_clock::time_point> result) {
+  std::vector<std::shared_ptr<OpenStream>> to_cancel;
+  std::uint64_t next_epoch = 0;
+  std::chrono::milliseconds next_interval{0};
+  {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (cancelled_ || !result.ok() || epoch != idle_sweep_epoch_) return;
+    idle_sweep_armed_ = false;
+    idle_sweep_timer_ = future<void>{};
+
+    std::size_t remaining = NonClosingStreamCountLocked(lk);
+    if (remaining <= min_streams_) return;
+
+    auto const now = std::chrono::steady_clock::now();
+    std::chrono::milliseconds const timeout = IdleSecondaryTimeout();
+    bool const under_pressure = budget_ && budget_->IsUnderPressure();
+    std::chrono::milliseconds const pressure_hysteresis =
+        timeout > std::chrono::milliseconds{0}
+            ? (std::min)(timeout, kMaxIdleSweepTick)
+            : kMaxIdleSweepTick;
+    bool has_remaining_idle = false;
+
+    stream_manager_->ForEachStream([&](StreamIterator it) {
+      if (!it->stream) return;
+      ReadStream& rs = *it->stream;
+      if (rs.lifecycle != StreamLifecycle::kIdle) return;
+      if (!it->active_ranges.empty() || rs.write_pending ||
+          !rs.next_request.read_ranges().empty() || rs.resuming) {
+        rs.lifecycle = StreamLifecycle::kActive;
+        ++rs.idle_epoch;
+        return;
+      }
+      if (remaining <= min_streams_) return;
+      auto const idle_age =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now -
+                                                                rs.idle_since);
+      bool const timed_out =
+          timeout > std::chrono::milliseconds{0} && idle_age >= timeout;
+      bool const pressure_prune =
+          under_pressure && idle_age >= pressure_hysteresis;
+      if (timed_out || pressure_prune) {
+        rs.lifecycle = StreamLifecycle::kClosing;
+        --remaining;
+        if (rs.stream) to_cancel.push_back(rs.stream);
+      } else {
+        has_remaining_idle = true;
+      }
+    });
+
+    if (has_remaining_idle && remaining > min_streams_) {
+      next_interval = IdleSweepInterval();
+      if (next_interval > std::chrono::milliseconds{0}) {
+        idle_sweep_armed_ = true;
+        next_epoch = ++idle_sweep_epoch_;
+      }
+    }
+  }
+  for (std::shared_ptr<OpenStream> const& stream : to_cancel) {
+    stream->Cancel();
+  }
+  if (next_epoch != 0) ArmIdleSweepTimer(next_epoch, next_interval);
 }
 
 ObjectDescriptorImpl::StreamIterator ObjectDescriptorImpl::SelectStreamForRead(
@@ -621,6 +769,10 @@ void ObjectDescriptorImpl::OnSubsequentStreamFailure(
 
   auto target = SelectStreamForFailover(lk);
   std::shared_ptr<ReadStream> target_stream = target->stream;
+  if (target_stream->lifecycle == StreamLifecycle::kIdle) {
+    target_stream->lifecycle = StreamLifecycle::kActive;
+    ++target_stream->idle_epoch;
+  }
   for (auto& [id, range] : pending) {
     std::int64_t const unread =
         unread_by_id.count(id) != 0 ? unread_by_id[id] : 0;
@@ -824,6 +976,10 @@ std::unique_ptr<storage::AsyncReaderConnection> ObjectDescriptorImpl::Read(
   auto it = unsaturated != stream_manager_->End() ? unsaturated
                                                   : SelectStreamForRead(lk);
   std::shared_ptr<ReadStream> read_stream = it->stream;
+  if (read_stream->lifecycle == StreamLifecycle::kIdle) {
+    read_stream->lifecycle = StreamLifecycle::kActive;
+    ++read_stream->idle_epoch;
+  }
   std::int64_t const id = ++read_id_generator_;
   stream_manager_->AddRange(it, id, range, unread_bytes);
   auto& read_range = *read_stream->next_request.add_read_ranges();
@@ -955,10 +1111,13 @@ void ObjectDescriptorImpl::Flush(
     // Every queued range was cancelled before it was sent, and no other range
     // is in flight. No write or `Read()` completion follows, so mark the
     // pending `Read()` idle here.
+    auto const [sweep_epoch, sweep_interval] =
+        MaybeMarkStreamIdleLocked(it, lk);
     std::uint64_t const sequence = ++read_stream->read_active_sequence;
     std::shared_ptr<OpenStream> current_stream = read_stream->stream;
     lk.unlock();
     current_stream->SetReadActive(false, sequence);
+    if (sweep_epoch != 0) ArmIdleSweepTimer(sweep_epoch, sweep_interval);
     return;
   }
 
@@ -990,6 +1149,13 @@ void ObjectDescriptorImpl::OnWrite(
   }
   if (!ok) return DoFinish(std::move(lk), read_stream, stream);
   it->stream->write_pending = false;
+  if (it->stream->next_request.read_ranges().empty()) {
+    auto const [sweep_epoch, sweep_interval] =
+        MaybeMarkStreamIdleLocked(it, lk);
+    lk.unlock();
+    if (sweep_epoch != 0) ArmIdleSweepTimer(sweep_epoch, sweep_interval);
+    return;
+  }
   Flush(std::move(lk), read_stream);
 }
 
@@ -1070,7 +1236,10 @@ void ObjectDescriptorImpl::OnRead(
   auto it_final = stream_manager_->Find(read_stream);
   if (it_final == stream_manager_->End() || !it_final->stream) return;
   RecordAndCleanupDoneRanges(it_final, ended_ids);
+  auto const [sweep_epoch, sweep_interval] =
+      MaybeMarkStreamIdleLocked(it_final, lk);
   DoRead(std::move(lk), read_stream);
+  if (sweep_epoch != 0) ArmIdleSweepTimer(sweep_epoch, sweep_interval);
 }
 
 void ObjectDescriptorImpl::EnablePendingFullObjectValidation(
@@ -1232,9 +1401,15 @@ void ObjectDescriptorImpl::OnFinish(
         it->stream->stream != stream) {
       return;
     }
-    if (it->stream->lifecycle == StreamLifecycle::kClosing) {
-      // Intentionally closed secondary stream: erase now that the RPC finished
-      // so the budget lease is returned after underlying buffers drain.
+    bool const closing_or_idle_secondary =
+        it->stream->lifecycle == StreamLifecycle::kClosing ||
+        (it->stream->lifecycle == StreamLifecycle::kIdle &&
+         it->active_ranges.empty() &&
+         NonClosingStreamCountLocked(lk) > min_streams_);
+    if (closing_or_idle_secondary) {
+      // Intentionally closed or server-closed idle secondary stream: erase now
+      // that the RPC finished so the budget lease is returned after underlying
+      // buffers drain, without eagerly resuming.
       std::unordered_map<std::int64_t, std::shared_ptr<ReadRange>> ranges =
           stream_manager_->RemoveStreamAndExtractRanges(it);
       lk.unlock();
